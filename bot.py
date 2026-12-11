@@ -6,10 +6,11 @@ import os
 import random
 import re
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
@@ -17,6 +18,8 @@ from openai import AsyncOpenAI
 # Если не хочешь использовать переменные, вставь значения вместо текста в кавычках.
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or "токен"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
+# Бесплатный ключ: войди на pixabay.com и открой pixabay.com/api/docs, ключ будет на странице
+PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY") or ""
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=TELEGRAM_TOKEN)
@@ -174,6 +177,45 @@ def search_images(query, is_gif=False):
     return []
 
 
+async def search_pixabay(query):
+    """Поиск фото в Pixabay (бесплатный API, работает с серверов). Возвращает список ссылок."""
+    if not PIXABAY_API_KEY:
+        return []
+    params = {
+        "key": PIXABAY_API_KEY,
+        "q": query[:100],
+        "lang": "ru",
+        "image_type": "photo",
+        "safesearch": "true",
+        "per_page": 30,
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get("https://pixabay.com/api/", params=params) as response:
+                if response.status != 200:
+                    logging.warning(f"Pixabay: HTTP {response.status}")
+                    return []
+                data = await response.json()
+        urls = [h.get("largeImageURL") or h.get("webformatURL") for h in data.get("hits", [])]
+        return [u for u in urls if u]
+    except Exception as e:
+        logging.warning(f"Pixabay: {e}")
+        return []
+
+
+async def download_bytes(url):
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+            data = await response.read()
+            if not data or len(data) > 9 * 1024 * 1024:
+                raise RuntimeError("Пустой или слишком большой файл")
+            return data
+
+
 def search_videos(query):
     try:
         with DDGS(timeout=15) as ddgs:
@@ -296,6 +338,27 @@ async def handle_request(message: types.Message):
     try:
         # ---------- картинки и гифки ----------
         if intent in ("photo", "gif"):
+            # Фото: сначала Pixabay (точные и красивые результаты), потом запасной вариант через DDGS
+            if intent == "photo":
+                pixabay_urls = await search_pixabay(query)
+                head = pixabay_urls[:10]
+                random.shuffle(head)
+                for url in head[:6]:
+                    try:
+                        data = await download_bytes(url)
+                        await message.answer_photo(
+                            photo=BufferedInputFile(data, filename="photo.jpg"),
+                            caption=f"📸 «{query}» · Pixabay",
+                        )
+                    except Exception as e:
+                        logging.info(f"Pixabay, пропуск {url}: {e}")
+                        continue
+                    try:
+                        await wait_msg.delete()
+                    except Exception:
+                        pass
+                    return
+
             urls = await asyncio.to_thread(search_images, query, intent == "gif")
             if not urls:
                 await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
