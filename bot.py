@@ -6,10 +6,11 @@ import os
 import random
 import re
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
@@ -71,6 +72,8 @@ STOP_WORDS = [
     "гиф", "гифку", "анимацию", "видео", "ролик", "новости", "инфу",
     "из", "с", "про", "на", "тему", "мне", "пожалуйста", "загугли", "поищи",
 ]
+
+BAD_IMAGE_DOMAINS = ("bing.com", "microsoft.com", "gstatic.com", "googleusercontent.com", "wikimedia.org/static")
 
 
 # ---------------------------------------------------------------- математика
@@ -145,10 +148,10 @@ def detect_intent(text, current_mode):
 
 
 def clean_query(text):
-    clean_text = re.sub(r"[^\w\s\?\-\.]", "", text.lower())
+    clean_text = re.sub(r"[^\w\s\-]", " ", text.lower())
     words = clean_text.split()
     keywords = [w for w in words if w not in STOP_WORDS]
-    return " ".join(keywords) if keywords else text
+    return " ".join(keywords) if keywords else " ".join(words)
 
 
 # ------------------------------------------------------------------- поиск
@@ -156,19 +159,58 @@ def search_images(query, is_gif=False):
     for attempt in range(2):
         try:
             with DDGS(timeout=15) as ddgs:
-                results = ddgs.images(
+                results = list(ddgs.images(
                     query=query,
                     region="ru-ru",
                     safesearch="moderate",
-                    type_image="gif" if is_gif else None,
-                    max_results=15,
-                )
-                urls = [item["image"] for item in results if "image" in item]
-                if urls:
-                    return urls
+                    type_image="gif" if is_gif else "photo",
+                    max_results=25,
+                ))
+            urls = []
+            for item in results:
+                url = item.get("image", "")
+                if not url.startswith("http"):
+                    continue
+                if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
+                    continue
+                if url.lower().endswith((".svg", ".ico")):
+                    continue
+                w = item.get("width") or 0
+                h = item.get("height") or 0
+                if not is_gif and (w and w < 300 or h and h < 300):
+                    continue
+                urls.append(url)
+            if urls:
+                return urls
         except Exception as e:
             logging.warning(f"Поиск картинок, попытка {attempt + 1}: {e}")
     return []
+
+
+async def download_media(url, is_gif=False):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(url, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return None
+                ctype = resp.headers.get("Content-Type", "").lower()
+                if not ctype.startswith("image/"):
+                    return None
+                data = await resp.read()
+                if len(data) < 5000 or len(data) > 10 * 1024 * 1024:
+                    return None
+                ext = "gif" if (is_gif or "gif" in ctype) else "jpg"
+                return BufferedInputFile(data, filename=f"image.{ext}")
+    except Exception:
+        return None
 
 
 def search_videos(query):
@@ -307,18 +349,22 @@ async def handle_request(message: types.Message):
 
     try:
         if intent in ("photo", "gif"):
-            urls = await asyncio.to_thread(search_images, query, intent == "gif")
+            is_gif = intent == "gif"
+            urls = await asyncio.to_thread(search_images, query, is_gif)
             if not urls:
                 await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
                 return
 
             random.shuffle(urls)
-            for url in urls[:6]:
+            for url in urls[:8]:
+                media_file = await download_media(url, is_gif=is_gif)
+                if not media_file:
+                    continue
                 try:
-                    if intent == "gif":
-                        await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
+                    if is_gif:
+                        await message.answer_animation(animation=media_file, caption=f"🎞 «{query}»")
                     else:
-                        await message.answer_photo(photo=url, caption=f"📸 «{query}»")
+                        await message.answer_photo(photo=media_file, caption=f"📸 «{query}»")
                 except Exception:
                     continue
 
@@ -328,7 +374,7 @@ async def handle_request(message: types.Message):
                     pass
                 return
 
-            await wait_msg.edit_text("Не удалось загрузить файл в Telegram. Попробуй другой запрос!")
+            await wait_msg.edit_text("Не удалось загрузить картинку. Попробуй другой запрос!")
 
         elif intent == "video":
             videos = await asyncio.to_thread(search_videos, query)
