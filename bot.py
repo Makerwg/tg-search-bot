@@ -14,8 +14,10 @@ from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
+# На Render задай переменные окружения TELEGRAM_TOKEN и GROQ_API_KEY.
+# Локально можно вставить значения вместо текста в кавычках.
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or "токен"
-GROQ_API_KEY = os.getenv("GROQ_API_KEY") or "апи ключ"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=TELEGRAM_TOKEN)
@@ -176,6 +178,9 @@ def _to_int(val):
 
 
 def search_ddgs_images(query, is_gif=False):
+    # Слова запроса (первые 4 буквы) для грубой проверки по заголовку картинки
+    words = [w[:4] for w in re.findall(r"[а-яёa-z0-9]{3,}", query.lower())]
+
     for backend in ("bing", "duckduckgo"):
         for attempt in range(2):
             try:
@@ -188,7 +193,7 @@ def search_ddgs_images(query, is_gif=False):
                         backend=backend,
                         max_results=35,
                     ))
-                urls = []
+                urls, matched = [], []
                 for item in results:
                     url = item.get("image", "")
                     if not isinstance(url, str) or not url.startswith("https://"):
@@ -202,90 +207,15 @@ def search_ddgs_images(query, is_gif=False):
                     if not is_gif and ((w and w < 250) or (h and h < 250)):
                         continue
                     urls.append(url)
+                    title = str(item.get("title", "")).lower()
+                    if words and all(wd in title for wd in words):
+                        matched.append(url)
                 if urls:
-                    return urls
+                    # сначала картинки, у которых в заголовке есть все слова запроса
+                    return matched or urls
             except Exception as e:
                 logging.warning(f"DDGS картинки ({backend}, попытка {attempt + 1}): {e}")
     return []
-
-
-# ----------------------------------------------------- проверка картинок через Google Vision
-VISION_TERMS = {
-    "кот": {"cat", "kitten", "feline", "felidae", "whiskers"},
-    "кошка": {"cat", "kitten", "feline", "felidae", "whiskers"},
-    "котёнок": {"cat", "kitten", "feline", "felidae"},
-    "котенок": {"cat", "kitten", "feline", "felidae"},
-    "собака": {"dog", "puppy", "canidae"},
-    "пёс": {"dog", "puppy", "canidae"},
-    "пес": {"dog", "puppy", "canidae"},
-    "щенок": {"dog", "puppy", "canidae"},
-    "машина": {"car", "vehicle", "automotive"},
-    "автомобиль": {"car", "vehicle", "automotive"},
-    "компьютер": {"computer", "desktop computer", "computer hardware"},
-    "ноутбук": {"laptop", "computer", "personal computer"},
-    "телефон": {"mobile phone", "smartphone", "phone"},
-    "самолёт": {"aircraft", "airplane", "plane"},
-    "самолет": {"aircraft", "airplane", "plane"},
-    "дом": {"house", "building", "home"},
-    "цветок": {"flower", "plant", "flora"},
-    "цветы": {"flower", "plant", "flora"},
-    "дерево": {"tree", "plant"},
-    "лес": {"forest", "woodland", "tree"},
-    "море": {"sea", "ocean", "water"},
-    "океан": {"ocean", "sea", "water"},
-    "человек": {"person", "human"},
-    "люди": {"person", "people", "human"},
-    "птица": {"bird"},
-    "лошадь": {"horse", "equine"},
-    "рыба": {"fish"},
-    "еда": {"food", "cuisine", "dish"},
-    "пицца": {"pizza", "food"},
-    "торт": {"cake", "dessert"},
-    "игровой": {"gaming", "video game", "computer hardware"},
-    "игровая": {"gaming", "video game"},
-    "рыжий": {"orange", "ginger", "red"},
-    "рыжая": {"orange", "ginger", "red"},
-    "чёрный": {"black"},
-    "черный": {"black"},
-    "белый": {"white"},
-    "белая": {"white"},
-}
-VISION_STOP_WORDS = {
-    "покажи", "найди", "пришли", "скинь", "фото", "фотку", "картинку",
-    "изображение", "снимок", "мне", "пожалуйста", "красивый", "красивая",
-    "красивое", "милый", "милая", "милое", "на", "с", "из", "про",
-}
-
-
-def verify_image_with_vision(image_bytes, query):
-    from google.cloud import vision
-
-    client = vision.ImageAnnotatorClient()
-    image = vision.Image(content=image_bytes)
-    response = client.label_detection(image=image, max_results=20)
-    if response.error.message:
-        raise RuntimeError(response.error.message)
-
-    labels = {
-        label.description.lower()
-        for label in response.label_annotations
-        if label.score >= 0.55
-    }
-    if not labels:
-        return False, "Vision не распознал объекты"
-
-    query_words = re.findall(r"[а-яёa-z0-9]+", query.lower())
-    query_words = [w for w in query_words if w not in VISION_STOP_WORDS and len(w) > 2]
-    expected = set()
-    for word in query_words:
-        expected.update(VISION_TERMS.get(word, {word}))
-
-    matched = any(
-        term in label or label in term
-        for term in expected
-        for label in labels
-    )
-    return matched, ", ".join(sorted(labels))
 
 
 async def download_image(url):
@@ -444,6 +374,7 @@ async def handle_request(message: types.Message):
     wait_msg = await message.answer(status_map[intent])
 
     try:
+        # ---------- картинки и гифки ----------
         if intent in ("photo", "gif"):
             is_gif = intent == "gif"
             urls = await asyncio.to_thread(search_ddgs_images, query, is_gif)
@@ -451,34 +382,19 @@ async def handle_request(message: types.Message):
                 await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
                 return
 
-            random.shuffle(urls)
-            vision_errors = 0
+            # лучшие совпадения идут первыми, поэтому перемешиваем только первые 10
+            head, tail = urls[:10], urls[10:]
+            random.shuffle(head)
+            urls = head + tail
 
-            for url in urls[:25]:
+            for url in urls[:12]:
                 try:
                     if is_gif:
                         await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
                     else:
                         image_bytes = await download_image(url)
-                        try:
-                            is_match, detected = await asyncio.to_thread(
-                                verify_image_with_vision, image_bytes, query
-                            )
-                        except Exception as vision_error:
-                            vision_errors += 1
-                            logging.warning(f"Google Vision: {vision_error}")
-                            continue
-
-                        logging.info(
-                            f"Vision для запроса '{query}': "
-                            f"{'подходит' if is_match else 'не подходит'}; метки: {detected}"
-                        )
-                        if not is_match:
-                            continue
-
                         photo = BufferedInputFile(image_bytes, filename="search_result.jpg")
                         await message.answer_photo(photo=photo, caption=f"📸 «{query}»")
-
                 except Exception as e:
                     logging.info(f"Пропуск URL ({url}): {e}")
                     continue
@@ -489,17 +405,9 @@ async def handle_request(message: types.Message):
                     pass
                 return
 
-            if not is_gif and vision_errors:
-                await wait_msg.edit_text(
-                    "Не удалось проверить изображения через Google Vision. "
-                    "Проверь подключение API и Secret File в Render."
-                )
-            else:
-                await wait_msg.edit_text(
-                    f"Не нашёл изображение, которое точно подходит под «{query}». "
-                    "Попробуй уточнить запрос."
-                )
+            await wait_msg.edit_text("Не удалось загрузить подходящее изображение. Попробуй уточнить запрос.")
 
+        # ---------- видео ----------
         elif intent == "video":
             videos = await asyncio.to_thread(search_videos, query)
             if not videos:
@@ -516,6 +424,7 @@ async def handle_request(message: types.Message):
 
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
 
+        # ---------- новости ----------
         elif intent == "news":
             news_list = await asyncio.to_thread(search_news, query)
             if not news_list:
@@ -532,6 +441,7 @@ async def handle_request(message: types.Message):
 
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
+        # ---------- текст ----------
         elif intent == "text":
             results = await asyncio.to_thread(search_text, query)
 
