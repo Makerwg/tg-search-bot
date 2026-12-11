@@ -3,7 +3,6 @@ import html
 import logging
 import math
 import os
-import random
 import re
 
 import aiohttp
@@ -168,28 +167,58 @@ def clean_query(text):
 
 
 # ------------------------------------------------------------------- поиск
+def _image_tokens(text):
+    """Нормализует слова для проверки соответствия запроса и названия."""
+    words = re.findall(r"[а-яёa-z0-9]+", (text or "").lower())
+    ignored = set(STOP_WORDS) | IGNORE_RELEVANCE_WORDS
+    tokens = set()
+    for word in words:
+        if len(word) < 3 or word in ignored:
+            continue
+        tokens.add(word[:6] if len(word) > 6 else word)
+    return tokens
+
+
+def _image_relevance(query, item):
+    """Заголовок важнее источника и URL при оценке релевантности."""
+    query_tokens = _image_tokens(query)
+    if not query_tokens:
+        return 1
+
+    title_tokens = _image_tokens(str(item.get("title") or ""))
+    source_tokens = _image_tokens(str(item.get("source") or ""))
+    page_tokens = _image_tokens(str(item.get("url") or ""))
+
+    return (
+        len(query_tokens & title_tokens) * 4
+        + len(query_tokens & source_tokens)
+        + len(query_tokens & page_tokens)
+    )
+
+
 def search_ddgs_images(query, is_gif=False):
+    """Ищет изображения и сортирует их по совпадению с запросом."""
     for attempt in range(2):
         try:
-            with DDGS(timeout=15) as ddgs:
+            with DDGS(timeout=20) as ddgs:
                 results = list(ddgs.images(
                     query=query,
                     region="ru-ru",
                     safesearch="moderate",
                     type_image="gif" if is_gif else None,
-                    max_results=35,
+                    max_results=50,
                 ))
-            urls = []
+
+            candidates = []
             for item in results:
                 url = item.get("image", "")
-                if not url.startswith("https://"):
+                if not isinstance(url, str) or not url.startswith("https://"):
                     continue
                 if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
                     continue
-                if url.lower().endswith((".svg", ".ico", ".webp")):
+                if url.lower().split("?")[0].endswith((".svg", ".ico")):
                     continue
-                # DDGS/Bing иногда возвращает размеры строками, поэтому
-                # обязательно приводим их к int перед сравнением.
+
                 try:
                     w = int(item.get("width") or 0)
                 except (TypeError, ValueError):
@@ -201,13 +230,24 @@ def search_ddgs_images(query, is_gif=False):
 
                 if not is_gif and ((w and w < 250) or (h and h < 250)):
                     continue
-                urls.append(url)
-            if urls:
-                return urls
-        except Exception as e:
-            logging.warning(f"DDGS картинки, попытка {attempt + 1}: {e}")
-    return []
+                candidates.append((_image_relevance(query, item), item))
 
+            # Не перемешиваем выдачу: лучшие совпадения идут первыми.
+            candidates.sort(key=lambda pair: pair[0], reverse=True)
+            if candidates:
+                best_score = candidates[0][0]
+                # Если метаданные дают совпадения, отбрасываем явно чужие результаты.
+                if best_score > 0:
+                    candidates = [pair for pair in candidates if pair[0] > 0]
+                ranked = [item for _, item in candidates]
+                logging.info(
+                    "Поиск изображений: %s кандидатов, лучший балл релевантности: %s",
+                    len(ranked), best_score
+                )
+                return ranked
+        except Exception as e:
+            logging.warning("DDGS картинки, попытка %s: %s", attempt + 1, e)
+    return []
 
 async def download_image(url, is_gif=False):
     """Скачивает изображение на Render, чтобы Telegram не загружал его сам по URL."""
@@ -388,15 +428,18 @@ async def handle_request(message: types.Message):
     try:
         if intent in ("photo", "gif"):
             is_gif = intent == "gif"
-            urls = await asyncio.to_thread(search_ddgs_images, query, is_gif)
-            if not urls:
-                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
+            candidates = await asyncio.to_thread(search_ddgs_images, query, is_gif)
+            if not candidates:
+                await wait_msg.edit_text(
+                    f"По запросу «{query}» не нашлось подходящих изображений 😔"
+                )
                 return
 
-            random.shuffle(urls)
-            sent = False
-
-            for url in urls[:20]:
+            sent_count = 0
+            # Проверяем до 35 результатов, чтобы пропускать битые ссылки
+            # и всё равно попытаться отправить до пяти изображений.
+            for item in candidates[:35]:
+                url = item.get("image", "")
                 downloaded = await download_image(url, is_gif=is_gif)
                 if not downloaded:
                     continue
@@ -404,14 +447,14 @@ async def handle_request(message: types.Message):
                 data, content_type = downloaded
                 try:
                     if is_gif:
+                        if "gif" not in content_type and not url.lower().split("?")[0].endswith(".gif"):
+                            continue
                         file = BufferedInputFile(data, filename="result.gif")
                         await message.answer_animation(
                             animation=file,
-                            caption=f"🎞 «{query}»",
+                            caption=f"🎞 «{query}»" if sent_count == 0 else None,
                         )
                     else:
-                        # Telegram принимает фото в JPEG/PNG. Некоторые сайты
-                        # могут отдавать другие форматы, такие ссылки пропускаем.
                         if content_type not in ("image/jpeg", "image/jpg", "image/png"):
                             logging.info("Пропуск неподдерживаемого формата фото: %s", content_type)
                             continue
@@ -419,23 +462,26 @@ async def handle_request(message: types.Message):
                         file = BufferedInputFile(data, filename=f"result.{extension}")
                         await message.answer_photo(
                             photo=file,
-                            caption=f"📸 «{query}»",
+                            caption=f"📸 «{query}»" if sent_count == 0 else None,
                         )
 
-                    sent = True
-                    break
+                    sent_count += 1
+                    if sent_count >= 5:
+                        break
                 except Exception as e:
                     logging.warning("Ошибка отправки изображения (%s): %s", url, e)
                     continue
 
-            if sent:
+            if sent_count:
                 try:
                     await wait_msg.delete()
                 except Exception:
                     pass
+                logging.info("Отправлено изображений по запросу «%s»: %s", query, sent_count)
             else:
                 await wait_msg.edit_text(
-                    "Не удалось загрузить картинку. Попробуй другой запрос!"
+                    "Нашёл результаты, но сами файлы не удалось загрузить. "
+                    "Попробуй другой запрос!"
                 )
 
         elif intent == "video":
