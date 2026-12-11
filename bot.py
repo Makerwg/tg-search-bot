@@ -189,8 +189,19 @@ def search_news(query):
         return []
 
 
+def is_relevant(query, results):
+    words = [w for w in re.findall(r"[а-яёa-z0-9]{3,}", query.lower())]
+    if not words:
+        return True
+    blob = " ".join(
+        f"{r.get('title', '')} {r.get('body', '')}".lower()
+        for r in results
+    )
+    return any(w in blob for w in words)
+
+
 def search_text(query):
-    for backend in ("yahoo", "brave", "startpage", "wikipedia", "duckduckgo", "auto"):
+    for backend in ("duckduckgo", "startpage", "brave", "wikipedia", "auto"):
         try:
             with DDGS(timeout=15) as ddgs:
                 results = list(ddgs.text(
@@ -198,9 +209,9 @@ def search_text(query):
                     region="ru-ru",
                     safesearch="moderate",
                     backend=backend,
-                    max_results=4,
+                    max_results=5,
                 ))
-            if results:
+            if results and is_relevant(query, results):
                 logging.info(f"Текстовый поиск: ответил {backend}")
                 return results
         except Exception as e:
@@ -216,10 +227,15 @@ def strip_markup(text):
 
 
 async def answer_with_ai(question, results):
-    sources = "\n\n".join(
-        f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
-        for i, r in enumerate(results)
-    )
+    if results:
+        sources = "\n\n".join(
+            f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
+            for i, r in enumerate(results)
+        )
+        user_prompt = f"Вопрос: {question}\n\nИсточники:\n{sources}"
+    else:
+        user_prompt = f"Вопрос: {question}\n\nИсточники не найдены, ответь на основе своих знаний."
+
     resp = await ai.chat.completions.create(
         model=AI_MODEL,
         max_tokens=1000,
@@ -228,13 +244,13 @@ async def answer_with_ai(question, results):
                 "role": "system",
                 "content": (
                     "Ты помощник в Telegram-боте. Ответь на вопрос пользователя по-русски, "
-                    "кратко и по делу (2-5 предложений), опираясь на найденные источники. "
-                    "Если в источниках нет ответа, так и скажи. "
+                    "кратко и по делу (2-5 предложений). Опирайся на найденные источники, "
+                    "а если источников нет или они не относятся к вопросу — ответь на основе своих знаний. "
                     "Не используй markdown, звёздочки и LaTeX. Формулы пиши обычным текстом, "
                     "например: D = b² - 4ac, x = (-b ± √D) / (2a)."
                 ),
             },
-            {"role": "user", "content": f"Вопрос: {question}\n\nИсточники:\n{sources}"},
+            {"role": "user", "content": user_prompt},
         ],
     )
     return strip_markup(resp.choices[0].message.content)
@@ -348,9 +364,6 @@ async def handle_request(message: types.Message):
 
         elif intent == "text":
             results = await asyncio.to_thread(search_text, query)
-            if not results:
-                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
-                return
 
             answer = None
             if ai:
@@ -360,19 +373,24 @@ async def handle_request(message: types.Message):
                     logging.warning(f"Ошибка ИИ: {e}")
 
             if answer:
-                links = []
-                for item in results[:3]:
-                    title = html.escape(item.get("title", "Источник")[:80])
-                    link = html.escape(item.get("href", ""), quote=True)
-                    links.append(f"• <a href=\"{link}\">{title}</a>")
-                text = html.escape(answer) + "\n\n<b>Источники:</b>\n" + "\n".join(links)
-            else:
+                text = html.escape(answer)
+                if results:
+                    links = []
+                    for item in results[:3]:
+                        title = html.escape(item.get("title", "Источник")[:80])
+                        link = html.escape(item.get("href", ""), quote=True)
+                        links.append(f"• <a href=\"{link}\">{title}</a>")
+                    text += "\n\n<b>Источники:</b>\n" + "\n".join(links)
+            elif results:
                 text = "🔎 <b>Вот что удалось найти:</b>\n\n"
                 for item in results[:3]:
                     title = html.escape(item.get("title", "Источник"))
                     body = html.escape(item.get("body", ""))
                     link = html.escape(item.get("href", ""), quote=True)
                     text += f"<b><a href=\"{link}\">{title}</a></b>\n{body}\n\n"
+            else:
+                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
+                return
 
             await wait_msg.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
 
