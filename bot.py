@@ -181,7 +181,7 @@ def search_ddgs_images(query, is_gif=False):
     # Слова запроса (первые 4 буквы) для грубой проверки по заголовку картинки
     words = [w[:4] for w in re.findall(r"[а-яёa-z0-9]{3,}", query.lower())]
 
-    for backend in ("bing", "duckduckgo"):
+    for backend in ("auto", "duckduckgo"):
         for attempt in range(2):
             try:
                 with DDGS(timeout=15) as ddgs:
