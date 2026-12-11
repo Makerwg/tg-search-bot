@@ -235,8 +235,27 @@ def search_news(query):
         return []
 
 
+IGNORE_RELEVANCE_WORDS = {
+    "как", "что", "кто", "где", "когда", "почему", "зачем", "сколько",
+    "для", "или", "это", "про", "над", "под", "без", "при", "через",
+    "лет", "the", "and", "for", "with", "what", "how", "why", "when", "where",
+}
+
+
+def is_relevant(query, results):
+    """Есть ли в найденном хотя бы одно значимое слово из вопроса (по основе слова)."""
+    stems = []
+    for w in re.findall(r"[а-яёa-z0-9]{4,}", query.lower()):
+        if w not in IGNORE_RELEVANCE_WORDS:
+            stems.append(w[:-3] if len(w) >= 8 else w[:-1] if len(w) >= 5 else w)
+    if not stems:
+        return True
+    blob = " ".join(f"{r.get('title', '')} {r.get('body', '')}".lower() for r in results)
+    return any(s in blob for s in stems)
+
+
 def search_text(query):
-    # Перебираем поисковые движки по очереди, пока один не вернёт результат
+    # Перебираем поисковые движки по очереди, пока один не вернёт подходящий результат
     for backend in ("yahoo", "brave", "startpage", "wikipedia", "duckduckgo", "auto"):
         try:
             with DDGS(timeout=15) as ddgs:
@@ -247,7 +266,7 @@ def search_text(query):
                     backend=backend,
                     max_results=4,
                 ))
-            if results:
+            if results and is_relevant(query, results):
                 logging.info(f"Текстовый поиск: ответил {backend}")
                 return results
         except Exception as e:
@@ -263,10 +282,13 @@ def strip_markup(text):
 
 
 async def answer_with_ai(question, results):
-    sources = "\n\n".join(
-        f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
-        for i, r in enumerate(results)
-    )
+    if results:
+        sources = "\n\n".join(
+            f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
+            for i, r in enumerate(results)
+        )
+    else:
+        sources = "Источники не найдены, ответь на основе своих знаний."
     resp = await ai.chat.completions.create(
         model=AI_MODEL,
         max_tokens=1000,
@@ -423,9 +445,6 @@ async def handle_request(message: types.Message):
         # ---------- текстовый поиск + ответ ИИ ----------
         elif intent == "text":
             results = await asyncio.to_thread(search_text, query)
-            if not results:
-                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
-                return
 
             answer = None
             if ai:
@@ -435,20 +454,24 @@ async def handle_request(message: types.Message):
                     logging.warning(f"Ошибка ИИ: {e}")
 
             if answer:
-                links = []
-                for item in results[:3]:
-                    title = html.escape(item.get("title", "Источник")[:80])
-                    link = html.escape(item.get("href", ""), quote=True)
-                    links.append(f"• <a href=\"{link}\">{title}</a>")
-                text = html.escape(answer) + "\n\n<b>Источники:</b>\n" + "\n".join(links)
-            else:
-                # запасной вариант: сниппеты со ссылками
+                text = html.escape(answer)
+                if results:
+                    links = []
+                    for item in results[:3]:
+                        title = html.escape(item.get("title", "Источник")[:80])
+                        link = html.escape(item.get("href", ""), quote=True)
+                        links.append(f"• <a href=\"{link}\">{title}</a>")
+                    text += "\n\n<b>Источники:</b>\n" + "\n".join(links)
+            elif results:
                 text = "🔎 <b>Вот что удалось найти:</b>\n\n"
                 for item in results[:3]:
                     title = html.escape(item.get("title", "Источник"))
                     body = html.escape(item.get("body", ""))
                     link = html.escape(item.get("href", ""), quote=True)
                     text += f"<b><a href=\"{link}\">{title}</a></b>\n{body}\n\n"
+            else:
+                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
+                return
 
             await wait_msg.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
 
