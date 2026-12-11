@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
@@ -72,6 +73,12 @@ STOP_WORDS = [
     "гиф", "гифку", "анимацию", "видео", "ролик", "новости", "инфу",
     "из", "с", "про", "на", "тему", "мне", "пожалуйста", "загугли", "поищи",
 ]
+
+IGNORE_RELEVANCE_WORDS = {
+    "как", "что", "кто", "где", "когда", "почему", "зачем", "сколько",
+    "для", "или", "это", "про", "над", "под", "без", "при", "через",
+    "the", "and", "for", "with", "what", "how", "why", "when", "where",
+}
 
 BAD_IMAGE_DOMAINS = ("bing.com", "microsoft.com", "gstatic.com", "googleusercontent.com", "wikimedia.org/static")
 
@@ -155,7 +162,7 @@ def clean_query(text):
 
 
 # ------------------------------------------------------------------- поиск
-def search_images(query, is_gif=False):
+def search_ddgs_images(query, is_gif=False):
     for attempt in range(2):
         try:
             with DDGS(timeout=15) as ddgs:
@@ -183,8 +190,48 @@ def search_images(query, is_gif=False):
             if urls:
                 return urls
         except Exception as e:
-            logging.warning(f"Поиск картинок, попытка {attempt + 1}: {e}")
+            logging.warning(f"DDGS картинки, попытка {attempt + 1}: {e}")
     return []
+
+
+async def search_commons_images(query, is_gif=False):
+    ext_filter = "filetype:gif" if is_gif else "filetype:bitmap"
+    api_url = (
+        "https://commons.wikimedia.org/w/api.php"
+        f"?action=query&generator=search&gsrnamespace=6&gsrlimit=15"
+        f"&gsrsearch={quote(f'{query} {ext_filter}')}"
+        "&prop=imageinfo&iiprop=url|size|mime&format=json"
+    )
+    headers = {"User-Agent": "TgSearchBot/1.0 (https://example.com)"}
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(api_url) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+        pages = data.get("query", {}).get("pages", {})
+        urls = []
+        for page in pages.values():
+            infos = page.get("imageinfo") or []
+            if not infos:
+                continue
+            info = infos[0]
+            url = info.get("url", "")
+            mime = info.get("mime", "")
+            w = info.get("width") or 0
+            h = info.get("height") or 0
+            if not url.startswith("http") or mime == "image/svg+xml":
+                continue
+            if is_gif and mime != "image/gif":
+                continue
+            if not is_gif and (w < 300 or h < 300):
+                continue
+            urls.append(url)
+        return urls
+    except Exception as e:
+        logging.warning(f"Wikimedia Commons картинки: {e}")
+        return []
 
 
 async def download_media(url, is_gif=False):
@@ -232,7 +279,10 @@ def search_news(query):
 
 
 def is_relevant(query, results):
-    words = [w for w in re.findall(r"[а-яёa-z0-9]{3,}", query.lower())]
+    words = [
+        w for w in re.findall(r"[а-яёa-z0-9]{4,}", query.lower())
+        if w not in IGNORE_RELEVANCE_WORDS
+    ]
     if not words:
         return True
     blob = " ".join(
@@ -350,13 +400,15 @@ async def handle_request(message: types.Message):
     try:
         if intent in ("photo", "gif"):
             is_gif = intent == "gif"
-            urls = await asyncio.to_thread(search_images, query, is_gif)
+            urls = await asyncio.to_thread(search_ddgs_images, query, is_gif)
+            if not urls:
+                urls = await search_commons_images(query, is_gif)
             if not urls:
                 await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
                 return
 
             random.shuffle(urls)
-            for url in urls[:8]:
+            for url in urls[:10]:
                 media_file = await download_media(url, is_gif=is_gif)
                 if not media_file:
                     continue
