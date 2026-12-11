@@ -1,0 +1,410 @@
+import asyncio
+import html
+import logging
+import math
+import os
+import random
+import re
+
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import CommandStart
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from ddgs import DDGS
+from openai import AsyncOpenAI
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or "токен"
+GROQ_API_KEY = os.getenv("GROQ_API_KEY") or "апи ключ"
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=TELEGRAM_TOKEN)
+dp = Dispatcher()
+
+ai = AsyncOpenAI(
+    api_key=GROQ_API_KEY,
+    base_url="https://api.groq.com/openai/v1",
+) if GROQ_API_KEY else None
+AI_MODEL = "openai/gpt-oss-120b"
+
+user_modes = {}
+
+MODE_BUTTONS = {
+    "🧠 Авто": "auto",
+    "📸 Фото": "photo",
+    "🎞 Гифки": "gif",
+    "🎬 Видео": "video",
+    "📰 Новости": "news",
+    "🔎 Текст": "text",
+}
+
+MODE_NAMES = {
+    "auto": "🧠 Умный авто-режим",
+    "photo": "📸 Только картинки",
+    "gif": "🎞 Только гифки",
+    "video": "🎬 Только видео",
+    "news": "📰 Только новости",
+    "text": "🔎 Только текстовый поиск",
+}
+
+main_keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🧠 Авто"), KeyboardButton(text="📸 Фото"), KeyboardButton(text="🎞 Гифки")],
+        [KeyboardButton(text="🎬 Видео"), KeyboardButton(text="📰 Новости"), KeyboardButton(text="🔎 Текст")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Спросите что угодно или выберите режим...",
+)
+
+PHOTO_TRIGGERS = ["фотку", "фото", "фотографию", "картинку", "картинка", "снимок", "изображение", "нарисуй", "покажи"]
+GIF_TRIGGERS = ["гиф", "гифку", "гифка", "анимацию", "анимация", "gif"]
+VIDEO_TRIGGERS = ["видео", "ролик", "клип", "ютуб", "youtube"]
+NEWS_TRIGGERS = ["новости", "новость", "свежее", "происшествия"]
+TEXT_TRIGGERS = [
+    "что такое", "кто такой", "кто такая", "кто такие", "почему", "зачем",
+    "сколько", "когда", "где находится", "как сделать", "как работает",
+    "рецепт", "переведи", "значение слова", "определение", "загугли", "поищи", "инфу",
+]
+
+STOP_WORDS = [
+    "пришли", "скинь", "покажи", "найди", "дай", "хочу", "отправь",
+    "фотку", "фото", "фотографию", "картинку", "снимок", "изображение",
+    "гиф", "гифку", "анимацию", "видео", "ролик", "новости", "инфу",
+    "из", "с", "про", "на", "тему", "мне", "пожалуйста", "загугли", "поищи",
+]
+
+
+# ---------------------------------------------------------------- математика
+def fmt_number(value):
+    if isinstance(value, float):
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
+def try_solve_math(text):
+    t = text.lower().strip().replace(",", ".")
+    t = re.sub(r"^(сколько будет|посчитай|вычисли|реши|найди|чему равен|чему равно)\s+", "", t)
+    t = t.rstrip("?=")
+
+    sqrt_match = re.search(r"(?:квадратный\s+)?корень\s+(?:из\s+)?(\d+(?:\.\d+)?)", t)
+    if sqrt_match:
+        num = float(sqrt_match.group(1))
+        return f"🧮 <b>√{sqrt_match.group(1)} = {fmt_number(math.sqrt(num))}</b>"
+
+    pow_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:в\s+степени|\^|\*\*)\s*(-?\d+(?:\.\d+)?)", t)
+    if pow_match:
+        base, exp = float(pow_match.group(1)), float(pow_match.group(2))
+        if abs(exp) > 1000:
+            return "Слишком большая степень 🙈"
+        try:
+            res = base ** exp
+        except (OverflowError, ZeroDivisionError):
+            return "Не получилось посчитать такую степень 🙈"
+        return f"🧮 <b>{pow_match.group(1)}^{pow_match.group(2)} = {fmt_number(res)}</b>"
+
+    expr = t.replace(":", "/").replace("х", "*").replace("x", "*")
+    if (
+        len(expr) <= 60
+        and "**" not in expr
+        and re.fullmatch(r"[\d\s\+\-\*\/\(\)\.]+", expr)
+        and any(op in expr for op in "+-*/")
+    ):
+        try:
+            res = eval(expr, {"__builtins__": None}, {})
+            if isinstance(res, (int, float)):
+                return f"🧮 <b>{html.escape(text.rstrip('?='))} = {fmt_number(res)}</b>"
+        except Exception:
+            pass
+
+    return None
+
+
+# ------------------------------------------------------------ определение режима
+def detect_intent(text, current_mode):
+    lower = text.lower().strip()
+    words = re.sub(r"[^\w\s]", "", lower).split()
+
+    if any(w in words for w in GIF_TRIGGERS):
+        return "gif"
+    if any(w in words for w in VIDEO_TRIGGERS):
+        return "video"
+    if any(w in words for w in NEWS_TRIGGERS):
+        return "news"
+
+    if current_mode != "auto":
+        return current_mode
+
+    if any(w in words for w in PHOTO_TRIGGERS):
+        return "photo"
+
+    if "?" in text or any(phrase in lower for phrase in TEXT_TRIGGERS):
+        return "text"
+    if len(words) >= 4:
+        return "text"
+
+    return "photo"
+
+
+def clean_query(text):
+    clean_text = re.sub(r"[^\w\s\?\-\.]", "", text.lower())
+    words = clean_text.split()
+    keywords = [w for w in words if w not in STOP_WORDS]
+    return " ".join(keywords) if keywords else text
+
+
+# ------------------------------------------------------------------- поиск
+def search_images(query, is_gif=False):
+    for attempt in range(2):
+        try:
+            with DDGS(timeout=15) as ddgs:
+                results = ddgs.images(
+                    query=query,
+                    region="ru-ru",
+                    safesearch="moderate",
+                    type_image="gif" if is_gif else None,
+                    max_results=15,
+                )
+                urls = [item["image"] for item in results if "image" in item]
+                if urls:
+                    return urls
+        except Exception as e:
+            logging.warning(f"Поиск картинок, попытка {attempt + 1}: {e}")
+    return []
+
+
+def search_videos(query):
+    try:
+        with DDGS(timeout=15) as ddgs:
+            return list(ddgs.videos(query=query, region="ru-ru", safesearch="moderate", max_results=5))
+    except Exception as e:
+        logging.warning(f"Поиск видео: {e}")
+        return []
+
+
+def search_news(query):
+    try:
+        with DDGS(timeout=15) as ddgs:
+            return list(ddgs.news(query=query, region="ru-ru", safesearch="moderate", max_results=5))
+    except Exception as e:
+        logging.warning(f"Поиск новостей: {e}")
+        return []
+
+
+def search_text(query):
+    for backend in ("yahoo", "brave", "startpage", "wikipedia", "duckduckgo", "auto"):
+        try:
+            with DDGS(timeout=15) as ddgs:
+                results = list(ddgs.text(
+                    query=query,
+                    region="ru-ru",
+                    safesearch="moderate",
+                    backend=backend,
+                    max_results=4,
+                ))
+            if results:
+                logging.info(f"Текстовый поиск: ответил {backend}")
+                return results
+        except Exception as e:
+            logging.warning(f"Текстовый поиск ({backend}): {e}")
+    return []
+
+
+# ---------------------------------------------------------------------- ИИ
+def strip_markup(text):
+    text = text.replace("**", "").replace("*", "")
+    text = text.replace("\\(", "").replace("\\)", "")
+    return text.strip()
+
+
+async def answer_with_ai(question, results):
+    sources = "\n\n".join(
+        f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
+        for i, r in enumerate(results)
+    )
+    resp = await ai.chat.completions.create(
+        model=AI_MODEL,
+        max_tokens=1000,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Ты помощник в Telegram-боте. Ответь на вопрос пользователя по-русски, "
+                    "кратко и по делу (2-5 предложений), опираясь на найденные источники. "
+                    "Если в источниках нет ответа, так и скажи. "
+                    "Не используй markdown, звёздочки и LaTeX. Формулы пиши обычным текстом, "
+                    "например: D = b² - 4ac, x = (-b ± √D) / (2a)."
+                ),
+            },
+            {"role": "user", "content": f"Вопрос: {question}\n\nИсточники:\n{sources}"},
+        ],
+    )
+    return strip_markup(resp.choices[0].message.content)
+
+
+# ---------------------------------------------------------------- хендлеры
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
+    user_modes[message.from_user.id] = "auto"
+    await message.answer(
+        "Привет! Теперь я работаю в <b>🧠 Умном авто-режиме</b> и сам понимаю, что тебе нужно:\n\n"
+        "🧮 <b>Математика:</b> «корень из 17» или «125 * 48» — посчитаю сам\n"
+        "📸 <b>Картинки:</b> «рыжий кот» или «покажи закат»\n"
+        "🔎 <b>Вопросы и текст:</b> «что такое квантовый компьютер?» или «сколько население Минска»\n"
+        "🎞 <b>Гифки / 🎬 Видео / 📰 Новости:</b> просто добавь нужное слово или выбери режим кнопкой внизу.",
+        reply_markup=main_keyboard,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(F.text.in_(MODE_BUTTONS.keys()))
+async def switch_mode(message: types.Message):
+    selected_mode = MODE_BUTTONS[message.text]
+    user_modes[message.from_user.id] = selected_mode
+    await message.answer(
+        f"✅ Выбран режим: <b>{MODE_NAMES[selected_mode]}</b>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message()
+async def handle_request(message: types.Message):
+    if not message.text:
+        return
+
+    math_answer = try_solve_math(message.text)
+    if math_answer:
+        await message.answer(math_answer, parse_mode="HTML")
+        return
+
+    current_mode = user_modes.get(message.from_user.id, "auto")
+    intent = detect_intent(message.text, current_mode)
+    query = clean_query(message.text) if intent in ("photo", "gif", "video", "news") else message.text.strip()
+    safe_query = html.escape(query)
+
+    status_map = {
+        "photo": f"📸 Ищу картинку: «{query}»...",
+        "gif": f"🎞 Ищу гифку: «{query}»...",
+        "video": f"🎬 Ищу видео: «{query}»...",
+        "news": f"📰 Ищу новости: «{query}»...",
+        "text": f"🔎 Ищу ответ: «{query}»...",
+    }
+    wait_msg = await message.answer(status_map[intent])
+
+    try:
+        if intent in ("photo", "gif"):
+            urls = await asyncio.to_thread(search_images, query, intent == "gif")
+            if not urls:
+                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
+                return
+
+            random.shuffle(urls)
+            for url in urls[:6]:
+                try:
+                    if intent == "gif":
+                        await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
+                    else:
+                        await message.answer_photo(photo=url, caption=f"📸 «{query}»")
+                except Exception:
+                    continue
+
+                try:
+                    await wait_msg.delete()
+                except Exception:
+                    pass
+                return
+
+            await wait_msg.edit_text("Не удалось загрузить файл в Telegram. Попробуй другой запрос!")
+
+        elif intent == "video":
+            videos = await asyncio.to_thread(search_videos, query)
+            if not videos:
+                await wait_msg.edit_text(f"Видео по запросу «{query}» не нашлось 😔")
+                return
+
+            lines = [f"🎬 <b>Видео по запросу «{safe_query}»:</b>\n"]
+            for v in videos[:4]:
+                title = html.escape(v.get("title", "Без названия"))
+                link = html.escape(v.get("content", ""), quote=True)
+                duration = v.get("duration", "")
+                dur_str = f" ({html.escape(str(duration))})" if duration else ""
+                lines.append(f"• <a href=\"{link}\">{title}</a>{dur_str}")
+
+            await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
+
+        elif intent == "news":
+            news_list = await asyncio.to_thread(search_news, query)
+            if not news_list:
+                await wait_msg.edit_text(f"Новостей по теме «{query}» не нашлось 😔")
+                return
+
+            lines = [f"📰 <b>Новости по теме «{safe_query}»:</b>\n"]
+            for item in news_list[:5]:
+                title = html.escape(item.get("title", "Новость"))
+                link = html.escape(item.get("url", ""), quote=True)
+                source = html.escape(item.get("source", ""))
+                src_str = f" <i>({source})</i>" if source else ""
+                lines.append(f"• <a href=\"{link}\">{title}</a>{src_str}")
+
+            await wait_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+
+        elif intent == "text":
+            results = await asyncio.to_thread(search_text, query)
+            if not results:
+                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
+                return
+
+            answer = None
+            if ai:
+                try:
+                    answer = await answer_with_ai(query, results)
+                except Exception as e:
+                    logging.warning(f"Ошибка ИИ: {e}")
+
+            if answer:
+                links = []
+                for item in results[:3]:
+                    title = html.escape(item.get("title", "Источник")[:80])
+                    link = html.escape(item.get("href", ""), quote=True)
+                    links.append(f"• <a href=\"{link}\">{title}</a>")
+                text = html.escape(answer) + "\n\n<b>Источники:</b>\n" + "\n".join(links)
+            else:
+                text = "🔎 <b>Вот что удалось найти:</b>\n\n"
+                for item in results[:3]:
+                    title = html.escape(item.get("title", "Источник"))
+                    body = html.escape(item.get("body", ""))
+                    link = html.escape(item.get("href", ""), quote=True)
+                    text += f"<b><a href=\"{link}\">{title}</a></b>\n{body}\n\n"
+
+            await wait_msg.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
+
+    except Exception as e:
+        logging.error(f"Ошибка ({intent}): {e}")
+        try:
+            await wait_msg.edit_text("Произошла ошибка при поиске. Попробуй через пару секунд.")
+        except Exception:
+            pass
+
+
+# ------------------------------------------------- мини-сервер для Render
+async def health_handler(request):
+    return web.Response(text="Bot is alive")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logging.info(f"HTTP-сервер запущен на порту {port}")
+
+
+async def main():
+    await start_web_server()
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
