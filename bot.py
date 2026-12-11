@@ -3,13 +3,14 @@ import html
 import logging
 import math
 import os
+import random
 import re
 
-import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, BufferedInputFile
+import aiohttp
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
@@ -167,125 +168,133 @@ def clean_query(text):
 
 
 # ------------------------------------------------------------------- поиск
-def _image_tokens(text):
-    """Нормализует слова для проверки соответствия запроса и названия."""
-    words = re.findall(r"[а-яёa-z0-9]+", (text or "").lower())
-    ignored = set(STOP_WORDS) | IGNORE_RELEVANCE_WORDS
-    tokens = set()
-    for word in words:
-        if len(word) < 3 or word in ignored:
-            continue
-        tokens.add(word[:6] if len(word) > 6 else word)
-    return tokens
-
-
-def _image_relevance(query, item):
-    """Заголовок важнее источника и URL при оценке релевантности."""
-    query_tokens = _image_tokens(query)
-    if not query_tokens:
-        return 1
-
-    title_tokens = _image_tokens(str(item.get("title") or ""))
-    source_tokens = _image_tokens(str(item.get("source") or ""))
-    page_tokens = _image_tokens(str(item.get("url") or ""))
-
-    return (
-        len(query_tokens & title_tokens) * 4
-        + len(query_tokens & source_tokens)
-        + len(query_tokens & page_tokens)
-    )
-
-
 def search_ddgs_images(query, is_gif=False):
-    """Ищет изображения и сортирует их по совпадению с запросом."""
     for attempt in range(2):
         try:
-            with DDGS(timeout=20) as ddgs:
+            with DDGS(timeout=15) as ddgs:
                 results = list(ddgs.images(
                     query=query,
                     region="ru-ru",
                     safesearch="moderate",
                     type_image="gif" if is_gif else None,
-                    max_results=50,
+                    max_results=35,
                 ))
-
-            candidates = []
+            urls = []
             for item in results:
                 url = item.get("image", "")
-                if not isinstance(url, str) or not url.startswith("https://"):
+                if not url.startswith("https://"):
                     continue
                 if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
                     continue
-                if url.lower().split("?")[0].endswith((".svg", ".ico")):
+                if url.lower().endswith((".svg", ".ico", ".webp")):
                     continue
-
-                try:
-                    w = int(item.get("width") or 0)
-                except (TypeError, ValueError):
-                    w = 0
-                try:
-                    h = int(item.get("height") or 0)
-                except (TypeError, ValueError):
-                    h = 0
-
-                if not is_gif and ((w and w < 250) or (h and h < 250)):
+                w = item.get("width") or 0
+                h = item.get("height") or 0
+                if not is_gif and (w and w < 250 or h and h < 250):
                     continue
-                candidates.append((_image_relevance(query, item), item))
-
-            # Не перемешиваем выдачу: лучшие совпадения идут первыми.
-            candidates.sort(key=lambda pair: pair[0], reverse=True)
-            if candidates:
-                best_score = candidates[0][0]
-                # Если метаданные дают совпадения, отбрасываем явно чужие результаты.
-                if best_score > 0:
-                    candidates = [pair for pair in candidates if pair[0] > 0]
-                ranked = [item for _, item in candidates]
-                logging.info(
-                    "Поиск изображений: %s кандидатов, лучший балл релевантности: %s",
-                    len(ranked), best_score
-                )
-                return ranked
+                urls.append(url)
+            if urls:
+                return urls
         except Exception as e:
-            logging.warning("DDGS картинки, попытка %s: %s", attempt + 1, e)
+            logging.warning(f"DDGS картинки, попытка {attempt + 1}: {e}")
     return []
 
-async def download_image(url, is_gif=False):
-    """Скачивает изображение на Render, чтобы Telegram не загружал его сам по URL."""
-    timeout = aiohttp.ClientTimeout(total=20, connect=8)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; TelegramSearchBot/1.0)"}
-    max_size = 49 * 1024 * 1024 if is_gif else 9 * 1024 * 1024
 
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.get(url, allow_redirects=True) as response:
-                if response.status != 200:
-                    logging.info("Картинка недоступна: HTTP %s (%s)", response.status, url)
-                    return None
+# ----------------------------------------------------- проверка картинок через Google Vision
+VISION_TERMS = {
+    "кот": {"cat", "kitten", "feline", "felidae", "whiskers"},
+    "кошка": {"cat", "kitten", "feline", "felidae", "whiskers"},
+    "котёнок": {"cat", "kitten", "feline", "felidae"},
+    "котенок": {"cat", "kitten", "feline", "felidae"},
+    "собака": {"dog", "puppy", "canidae"},
+    "пёс": {"dog", "puppy", "canidae"},
+    "пес": {"dog", "puppy", "canidae"},
+    "щенок": {"dog", "puppy", "canidae"},
+    "машина": {"car", "vehicle", "automotive"},
+    "автомобиль": {"car", "vehicle", "automotive"},
+    "компьютер": {"computer", "desktop computer", "computer hardware"},
+    "ноутбук": {"laptop", "computer", "personal computer"},
+    "телефон": {"mobile phone", "smartphone", "phone"},
+    "самолёт": {"aircraft", "airplane", "plane"},
+    "самолет": {"aircraft", "airplane", "plane"},
+    "дом": {"house", "building", "home"},
+    "цветок": {"flower", "plant", "flora"},
+    "цветы": {"flower", "plant", "flora"},
+    "дерево": {"tree", "plant"},
+    "лес": {"forest", "woodland", "tree"},
+    "море": {"sea", "ocean", "water"},
+    "океан": {"ocean", "sea", "water"},
+    "человек": {"person", "human"},
+    "люди": {"person", "people", "human"},
+    "птица": {"bird"},
+    "лошадь": {"horse", "equine"},
+    "рыба": {"fish"},
+    "еда": {"food", "cuisine", "dish"},
+    "пицца": {"pizza", "food"},
+    "торт": {"cake", "dessert"},
+    "игровой": {"gaming", "video game", "computer hardware"},
+    "игровая": {"gaming", "video game"},
+    "рыжий": {"orange", "ginger", "red"},
+    "рыжая": {"orange", "ginger", "red"},
+    "чёрный": {"black"},
+    "черный": {"black"},
+    "белый": {"white"},
+    "белая": {"white"},
+}
+VISION_STOP_WORDS = {
+    "покажи", "найди", "пришли", "скинь", "фото", "фотку", "картинку",
+    "изображение", "снимок", "мне", "пожалуйста", "красивый", "красивая",
+    "красивое", "милый", "милая", "милое", "на", "с", "из", "про",
+}
 
-                content_type = response.headers.get("Content-Type", "").lower()
-                if not content_type.startswith("image/"):
-                    logging.info("Ссылка вернула не изображение: %s (%s)", content_type, url)
-                    return None
 
-                content_length = response.headers.get("Content-Length")
-                if content_length:
-                    try:
-                        if int(content_length) > max_size:
-                            logging.info("Изображение слишком большое: %s", url)
-                            return None
-                    except ValueError:
-                        pass
+def verify_image_with_vision(image_bytes, query):
+    from google.cloud import vision
 
-                data = await response.read()
-                if len(data) < 100 or len(data) > max_size:
-                    logging.info("Неподходящий размер файла: %s байт (%s)", len(data), url)
-                    return None
+    client = vision.ImageAnnotatorClient()
+    image = vision.Image(content=image_bytes)
+    response = client.label_detection(image=image, max_results=20)
+    if response.error.message:
+        raise RuntimeError(response.error.message)
 
-                return data, content_type
+    labels = {
+        label.description.lower()
+        for label in response.label_annotations
+        if label.score >= 0.55
+    }
+    if not labels:
+        return False, "Vision не распознал объекты"
 
-    except Exception as e:
-        logging.warning("Не удалось скачать изображение %s: %s", url, e)
-        return None
+    query_words = re.findall(r"[а-яёa-z0-9]+", query.lower())
+    query_words = [w for w in query_words if w not in VISION_STOP_WORDS and len(w) > 2]
+    expected = set()
+    for word in query_words:
+        expected.update(VISION_TERMS.get(word, {word}))
+
+    matched = any(
+        term in label or label in term
+        for term in expected
+        for label in labels
+    )
+    return matched, ", ".join(sorted(labels))
+
+
+async def download_image(url):
+    timeout = aiohttp.ClientTimeout(total=15)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            if response.status != 200:
+                raise RuntimeError(f"HTTP {response.status}")
+            content_type = response.headers.get("Content-Type", "").lower()
+            if not content_type.startswith("image/"):
+                raise RuntimeError("Ссылка не ведёт на изображение")
+            data = await response.read()
+            if len(data) > 8 * 1024 * 1024:
+                raise RuntimeError("Изображение больше 8 МБ")
+            if not data:
+                raise RuntimeError("Пустой файл")
+            return data
 
 
 def search_videos(query):
@@ -428,60 +437,58 @@ async def handle_request(message: types.Message):
     try:
         if intent in ("photo", "gif"):
             is_gif = intent == "gif"
-            candidates = await asyncio.to_thread(search_ddgs_images, query, is_gif)
-            if not candidates:
-                await wait_msg.edit_text(
-                    f"По запросу «{query}» не нашлось подходящих изображений 😔"
-                )
+            urls = await asyncio.to_thread(search_ddgs_images, query, is_gif)
+            if not urls:
+                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
                 return
 
-            sent_count = 0
-            # Проверяем до 35 результатов, чтобы пропускать битые ссылки
-            # и всё равно попытаться отправить до пяти изображений.
-            for item in candidates[:35]:
-                url = item.get("image", "")
-                downloaded = await download_image(url, is_gif=is_gif)
-                if not downloaded:
-                    continue
+            random.shuffle(urls)
+            vision_errors = 0
 
-                data, content_type = downloaded
+            for url in urls[:25]:
                 try:
                     if is_gif:
-                        if "gif" not in content_type and not url.lower().split("?")[0].endswith(".gif"):
-                            continue
-                        file = BufferedInputFile(data, filename="result.gif")
-                        await message.answer_animation(
-                            animation=file,
-                            caption=f"🎞 «{query}»" if sent_count == 0 else None,
-                        )
+                        await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
                     else:
-                        if content_type not in ("image/jpeg", "image/jpg", "image/png"):
-                            logging.info("Пропуск неподдерживаемого формата фото: %s", content_type)
+                        image_bytes = await download_image(url)
+                        try:
+                            is_match, detected = await asyncio.to_thread(
+                                verify_image_with_vision, image_bytes, query
+                            )
+                        except Exception as vision_error:
+                            vision_errors += 1
+                            logging.warning(f"Google Vision: {vision_error}")
                             continue
-                        extension = "png" if content_type == "image/png" else "jpg"
-                        file = BufferedInputFile(data, filename=f"result.{extension}")
-                        await message.answer_photo(
-                            photo=file,
-                            caption=f"📸 «{query}»" if sent_count == 0 else None,
-                        )
 
-                    sent_count += 1
-                    if sent_count >= 5:
-                        break
+                        logging.info(
+                            f"Vision для запроса '{query}': "
+                            f"{'подходит' if is_match else 'не подходит'}; метки: {detected}"
+                        )
+                        if not is_match:
+                            continue
+
+                        photo = BufferedInputFile(image_bytes, filename="search_result.jpg")
+                        await message.answer_photo(photo=photo, caption=f"📸 «{query}»")
+
                 except Exception as e:
-                    logging.warning("Ошибка отправки изображения (%s): %s", url, e)
+                    logging.info(f"Пропуск URL ({url}): {e}")
                     continue
 
-            if sent_count:
                 try:
                     await wait_msg.delete()
                 except Exception:
                     pass
-                logging.info("Отправлено изображений по запросу «%s»: %s", query, sent_count)
+                return
+
+            if not is_gif and vision_errors:
+                await wait_msg.edit_text(
+                    "Не удалось проверить изображения через Google Vision. "
+                    "Проверь подключение API и Secret File в Render."
+                )
             else:
                 await wait_msg.edit_text(
-                    "Нашёл результаты, но сами файлы не удалось загрузить. "
-                    "Попробуй другой запрос!"
+                    f"Не нашёл изображение, которое точно подходит под «{query}». "
+                    "Попробуй уточнить запрос."
                 )
 
         elif intent == "video":
