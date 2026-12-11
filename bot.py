@@ -6,16 +6,15 @@ import os
 import random
 import re
 
-import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
-# На Render задай переменные окружения TELEGRAM_TOKEN и GROQ_API_KEY.
-# Локально можно вставить значения вместо текста в кавычках.
+# Токены берём из переменных окружения (set TELEGRAM_TOKEN=... и set GROQ_API_KEY=...).
+# Если не хочешь использовать переменные, вставь значения вместо текста в кавычках.
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or "токен"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY") or ""
 
@@ -23,6 +22,7 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=TELEGRAM_TOKEN)
 dp = Dispatcher()
 
+# ИИ для ответов на вопросы. Если ключа нет, бот просто покажет ссылки.
 ai = AsyncOpenAI(
     api_key=GROQ_API_KEY,
     base_url="https://api.groq.com/openai/v1",
@@ -74,21 +74,6 @@ STOP_WORDS = [
     "гиф", "гифку", "анимацию", "видео", "ролик", "новости", "инфу",
     "из", "с", "про", "на", "тему", "мне", "пожалуйста", "загугли", "поищи",
 ]
-
-IGNORE_RELEVANCE_WORDS = {
-    "как", "что", "кто", "где", "когда", "почему", "зачем", "сколько",
-    "для", "или", "это", "про", "над", "под", "без", "при", "через",
-    "the", "and", "for", "with", "what", "how", "why", "when", "where",
-}
-
-BAD_IMAGE_DOMAINS = (
-    "bing.com",
-    "microsoft.com",
-    "gstatic.com",
-    "googleusercontent.com",
-    "wikimedia.org",
-    "wikipedia.org",
-)
 
 
 # ---------------------------------------------------------------- математика
@@ -163,77 +148,30 @@ def detect_intent(text, current_mode):
 
 
 def clean_query(text):
-    clean_text = re.sub(r"[^\w\s\-]", " ", text.lower())
+    clean_text = re.sub(r"[^\w\s\?\-\.]", "", text.lower())
     words = clean_text.split()
     keywords = [w for w in words if w not in STOP_WORDS]
-    return " ".join(keywords) if keywords else " ".join(words)
+    return " ".join(keywords) if keywords else text
 
 
 # ------------------------------------------------------------------- поиск
-def _to_int(val):
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return 0
-
-
-def search_ddgs_images(query, is_gif=False):
-    # Слова запроса (первые 4 буквы) для грубой проверки по заголовку картинки
-    words = [w[:4] for w in re.findall(r"[а-яёa-z0-9]{3,}", query.lower())]
-
-    for backend in ("auto", "duckduckgo"):
-        for attempt in range(2):
-            try:
-                with DDGS(timeout=15) as ddgs:
-                    results = list(ddgs.images(
-                        query=query,
-                        region="ru-ru",
-                        safesearch="moderate",
-                        type_image="gif" if is_gif else None,
-                        backend=backend,
-                        max_results=35,
-                    ))
-                urls, matched = [], []
-                for item in results:
-                    url = item.get("image", "")
-                    if not isinstance(url, str) or not url.startswith("https://"):
-                        continue
-                    if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
-                        continue
-                    if url.lower().endswith((".svg", ".ico", ".webp")):
-                        continue
-                    w = _to_int(item.get("width"))
-                    h = _to_int(item.get("height"))
-                    if not is_gif and ((w and w < 250) or (h and h < 250)):
-                        continue
-                    urls.append(url)
-                    title = str(item.get("title", "")).lower()
-                    if words and all(wd in title for wd in words):
-                        matched.append(url)
+def search_images(query, is_gif=False):
+    for attempt in range(2):
+        try:
+            with DDGS(timeout=15) as ddgs:
+                results = ddgs.images(
+                    query=query,
+                    region="ru-ru",
+                    safesearch="moderate",
+                    type_image="gif" if is_gif else None,
+                    max_results=15,
+                )
+                urls = [item["image"] for item in results if "image" in item]
                 if urls:
-                    # сначала картинки, у которых в заголовке есть все слова запроса
-                    return matched + [u for u in urls if u not in matched]
-            except Exception as e:
-                logging.warning(f"DDGS картинки ({backend}, попытка {attempt + 1}): {e}")
+                    return urls
+        except Exception as e:
+            logging.warning(f"Поиск картинок, попытка {attempt + 1}: {e}")
     return []
-
-
-async def download_image(url):
-    timeout = aiohttp.ClientTimeout(total=15)
-    headers = {"User-Agent": "Mozilla/5.0"}
-    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-        async with session.get(url, allow_redirects=True) as response:
-            if response.status != 200:
-                raise RuntimeError(f"HTTP {response.status}")
-            content_type = response.headers.get("Content-Type", "").lower()
-            if not content_type.startswith("image/"):
-                raise RuntimeError("Ссылка не ведёт на изображение")
-            data = await response.read()
-            if len(data) > 8 * 1024 * 1024:
-                raise RuntimeError("Изображение больше 8 МБ")
-            if not data:
-                raise RuntimeError("Пустой файл")
-            return data
 
 
 def search_videos(query):
@@ -254,22 +192,9 @@ def search_news(query):
         return []
 
 
-def is_relevant(query, results):
-    words = [
-        w for w in re.findall(r"[а-яёa-z0-9]{4,}", query.lower())
-        if w not in IGNORE_RELEVANCE_WORDS
-    ]
-    if not words:
-        return True
-    blob = " ".join(
-        f"{r.get('title', '')} {r.get('body', '')}".lower()
-        for r in results
-    )
-    return any(w in blob for w in words)
-
-
 def search_text(query):
-    for backend in ("duckduckgo", "startpage", "brave", "wikipedia", "auto"):
+    # Перебираем поисковые движки по очереди, пока один не вернёт результат
+    for backend in ("yahoo", "brave", "startpage", "wikipedia", "duckduckgo", "auto"):
         try:
             with DDGS(timeout=15) as ddgs:
                 results = list(ddgs.text(
@@ -277,9 +202,9 @@ def search_text(query):
                     region="ru-ru",
                     safesearch="moderate",
                     backend=backend,
-                    max_results=5,
+                    max_results=4,
                 ))
-            if results and is_relevant(query, results):
+            if results:
                 logging.info(f"Текстовый поиск: ответил {backend}")
                 return results
         except Exception as e:
@@ -295,15 +220,10 @@ def strip_markup(text):
 
 
 async def answer_with_ai(question, results):
-    if results:
-        sources = "\n\n".join(
-            f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
-            for i, r in enumerate(results)
-        )
-        user_prompt = f"Вопрос: {question}\n\nИсточники:\n{sources}"
-    else:
-        user_prompt = f"Вопрос: {question}\n\nИсточники не найдены, ответь на основе своих знаний."
-
+    sources = "\n\n".join(
+        f"[{i + 1}] {r.get('title', '')}\n{r.get('body', '')}"
+        for i, r in enumerate(results)
+    )
     resp = await ai.chat.completions.create(
         model=AI_MODEL,
         max_tokens=1000,
@@ -312,44 +232,16 @@ async def answer_with_ai(question, results):
                 "role": "system",
                 "content": (
                     "Ты помощник в Telegram-боте. Ответь на вопрос пользователя по-русски, "
-                    "кратко и по делу (2-5 предложений). Опирайся на найденные источники, "
-                    "а если источников нет или они не относятся к вопросу — ответь на основе своих знаний. "
+                    "кратко и по делу (2-5 предложений), опираясь на найденные источники. "
+                    "Если в источниках нет ответа, так и скажи. "
                     "Не используй markdown, звёздочки и LaTeX. Формулы пиши обычным текстом, "
                     "например: D = b² - 4ac, x = (-b ± √D) / (2a)."
                 ),
             },
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": f"Вопрос: {question}\n\nИсточники:\n{sources}"},
         ],
     )
     return strip_markup(resp.choices[0].message.content)
-
-
-async def normalize_image_query(query):
-    """Исправляет опечатки и сленг: 'котяра' -> 'кот'. Если ИИ недоступен, возвращает запрос как есть."""
-    if not ai:
-        return query
-    try:
-        resp = await ai.chat.completions.create(
-            model=AI_MODEL,
-            max_tokens=300,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Преобразуй запрос в короткий точный запрос для поиска картинок на русском: "
-                        "исправь опечатки, замени сленг и уменьшительные слова нейтральным словом "
-                        "(например, 'котяра' -> 'кот'). Ответь только самим запросом, "
-                        "без кавычек и пояснений."
-                    ),
-                },
-                {"role": "user", "content": query},
-            ],
-        )
-        fixed = strip_markup(resp.choices[0].message.content or "").strip().strip('"«»')
-        return fixed[:80] if fixed else query
-    except Exception as e:
-        logging.warning(f"Нормализация запроса: {e}")
-        return query
 
 
 # ---------------------------------------------------------------- хендлеры
@@ -404,33 +296,20 @@ async def handle_request(message: types.Message):
     try:
         # ---------- картинки и гифки ----------
         if intent in ("photo", "gif"):
-            is_gif = intent == "gif"
-            search_query = await normalize_image_query(query)
-            logging.info(f"Запрос картинки: '{query}' -> '{search_query}'")
-            urls = await asyncio.to_thread(search_ddgs_images, search_query, is_gif)
+            urls = await asyncio.to_thread(search_images, query, intent == "gif")
             if not urls:
                 await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
                 return
 
-            # лучшие совпадения идут первыми, поэтому перемешиваем только первые 5
-            head, tail = urls[:5], urls[5:]
-            random.shuffle(head)
-            urls = head + tail
-
-            for url in urls[:20]:
+            random.shuffle(urls)
+            for url in urls[:6]:
                 try:
-                    if is_gif:
+                    if intent == "gif":
                         await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
                     else:
-                        try:
-                            image_bytes = await download_image(url)
-                            photo = BufferedInputFile(image_bytes, filename="search_result.jpg")
-                        except Exception:
-                            photo = url  # пусть Telegram сам скачает по ссылке
-                        await message.answer_photo(photo=photo, caption=f"📸 «{query}»")
-                except Exception as e:
-                    logging.info(f"Пропуск URL ({url}): {e}")
-                    continue
+                        await message.answer_photo(photo=url, caption=f"📸 «{query}»")
+                except Exception:
+                    continue  # эта ссылка не загрузилась, пробуем следующую
 
                 try:
                     await wait_msg.delete()
@@ -438,7 +317,7 @@ async def handle_request(message: types.Message):
                     pass
                 return
 
-            await wait_msg.edit_text("Не удалось загрузить подходящее изображение. Попробуй уточнить запрос.")
+            await wait_msg.edit_text("Не удалось загрузить файл в Telegram. Попробуй другой запрос!")
 
         # ---------- видео ----------
         elif intent == "video":
@@ -474,9 +353,12 @@ async def handle_request(message: types.Message):
 
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
-        # ---------- текст ----------
+        # ---------- текстовый поиск + ответ ИИ ----------
         elif intent == "text":
             results = await asyncio.to_thread(search_text, query)
+            if not results:
+                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
+                return
 
             answer = None
             if ai:
@@ -486,24 +368,20 @@ async def handle_request(message: types.Message):
                     logging.warning(f"Ошибка ИИ: {e}")
 
             if answer:
-                text = html.escape(answer)
-                if results:
-                    links = []
-                    for item in results[:3]:
-                        title = html.escape(item.get("title", "Источник")[:80])
-                        link = html.escape(item.get("href", ""), quote=True)
-                        links.append(f"• <a href=\"{link}\">{title}</a>")
-                    text += "\n\n<b>Источники:</b>\n" + "\n".join(links)
-            elif results:
+                links = []
+                for item in results[:3]:
+                    title = html.escape(item.get("title", "Источник")[:80])
+                    link = html.escape(item.get("href", ""), quote=True)
+                    links.append(f"• <a href=\"{link}\">{title}</a>")
+                text = html.escape(answer) + "\n\n<b>Источники:</b>\n" + "\n".join(links)
+            else:
+                # запасной вариант: сниппеты со ссылками
                 text = "🔎 <b>Вот что удалось найти:</b>\n\n"
                 for item in results[:3]:
                     title = html.escape(item.get("title", "Источник"))
                     body = html.escape(item.get("body", ""))
                     link = html.escape(item.get("href", ""), quote=True)
                     text += f"<b><a href=\"{link}\">{title}</a></b>\n{body}\n\n"
-            else:
-                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
-                return
 
             await wait_msg.edit_text(text, parse_mode="HTML", disable_web_page_preview=True)
 
