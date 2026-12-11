@@ -212,7 +212,7 @@ def search_ddgs_images(query, is_gif=False):
                         matched.append(url)
                 if urls:
                     # сначала картинки, у которых в заголовке есть все слова запроса
-                    return matched or urls
+                    return matched + [u for u in urls if u not in matched]
             except Exception as e:
                 logging.warning(f"DDGS картинки ({backend}, попытка {attempt + 1}): {e}")
     return []
@@ -324,6 +324,34 @@ async def answer_with_ai(question, results):
     return strip_markup(resp.choices[0].message.content)
 
 
+async def normalize_image_query(query):
+    """Исправляет опечатки и сленг: 'котяра' -> 'кот'. Если ИИ недоступен, возвращает запрос как есть."""
+    if not ai:
+        return query
+    try:
+        resp = await ai.chat.completions.create(
+            model=AI_MODEL,
+            max_tokens=300,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Преобразуй запрос в короткий точный запрос для поиска картинок на русском: "
+                        "исправь опечатки, замени сленг и уменьшительные слова нейтральным словом "
+                        "(например, 'котяра' -> 'кот'). Ответь только самим запросом, "
+                        "без кавычек и пояснений."
+                    ),
+                },
+                {"role": "user", "content": query},
+            ],
+        )
+        fixed = strip_markup(resp.choices[0].message.content or "").strip().strip('"«»')
+        return fixed[:80] if fixed else query
+    except Exception as e:
+        logging.warning(f"Нормализация запроса: {e}")
+        return query
+
+
 # ---------------------------------------------------------------- хендлеры
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
@@ -377,23 +405,28 @@ async def handle_request(message: types.Message):
         # ---------- картинки и гифки ----------
         if intent in ("photo", "gif"):
             is_gif = intent == "gif"
-            urls = await asyncio.to_thread(search_ddgs_images, query, is_gif)
+            search_query = await normalize_image_query(query)
+            logging.info(f"Запрос картинки: '{query}' -> '{search_query}'")
+            urls = await asyncio.to_thread(search_ddgs_images, search_query, is_gif)
             if not urls:
                 await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
                 return
 
-            # лучшие совпадения идут первыми, поэтому перемешиваем только первые 10
-            head, tail = urls[:10], urls[10:]
+            # лучшие совпадения идут первыми, поэтому перемешиваем только первые 5
+            head, tail = urls[:5], urls[5:]
             random.shuffle(head)
             urls = head + tail
 
-            for url in urls[:12]:
+            for url in urls[:20]:
                 try:
                     if is_gif:
                         await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
                     else:
-                        image_bytes = await download_image(url)
-                        photo = BufferedInputFile(image_bytes, filename="search_result.jpg")
+                        try:
+                            image_bytes = await download_image(url)
+                            photo = BufferedInputFile(image_bytes, filename="search_result.jpg")
+                        except Exception:
+                            photo = url  # пусть Telegram сам скачает по ссылке
                         await message.answer_photo(photo=photo, caption=f"📸 «{query}»")
                 except Exception as e:
                     logging.info(f"Пропуск URL ({url}): {e}")
