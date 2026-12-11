@@ -1,4 +1,3 @@
-
 import asyncio
 import html
 import logging
@@ -7,10 +6,11 @@ import os
 import random
 import re
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
@@ -188,9 +188,18 @@ def search_ddgs_images(query, is_gif=False):
                     continue
                 if url.lower().endswith((".svg", ".ico", ".webp")):
                     continue
-                w = item.get("width") or 0
-                h = item.get("height") or 0
-                if not is_gif and (w and w < 250 or h and h < 250):
+                # DDGS/Bing иногда возвращает размеры строками, поэтому
+                # обязательно приводим их к int перед сравнением.
+                try:
+                    w = int(item.get("width") or 0)
+                except (TypeError, ValueError):
+                    w = 0
+                try:
+                    h = int(item.get("height") or 0)
+                except (TypeError, ValueError):
+                    h = 0
+
+                if not is_gif and ((w and w < 250) or (h and h < 250)):
                     continue
                 urls.append(url)
             if urls:
@@ -198,6 +207,45 @@ def search_ddgs_images(query, is_gif=False):
         except Exception as e:
             logging.warning(f"DDGS картинки, попытка {attempt + 1}: {e}")
     return []
+
+
+async def download_image(url, is_gif=False):
+    """Скачивает изображение на Render, чтобы Telegram не загружал его сам по URL."""
+    timeout = aiohttp.ClientTimeout(total=20, connect=8)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; TelegramSearchBot/1.0)"}
+    max_size = 49 * 1024 * 1024 if is_gif else 9 * 1024 * 1024
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(url, allow_redirects=True) as response:
+                if response.status != 200:
+                    logging.info("Картинка недоступна: HTTP %s (%s)", response.status, url)
+                    return None
+
+                content_type = response.headers.get("Content-Type", "").lower()
+                if not content_type.startswith("image/"):
+                    logging.info("Ссылка вернула не изображение: %s (%s)", content_type, url)
+                    return None
+
+                content_length = response.headers.get("Content-Length")
+                if content_length:
+                    try:
+                        if int(content_length) > max_size:
+                            logging.info("Изображение слишком большое: %s", url)
+                            return None
+                    except ValueError:
+                        pass
+
+                data = await response.read()
+                if len(data) < 100 or len(data) > max_size:
+                    logging.info("Неподходящий размер файла: %s байт (%s)", len(data), url)
+                    return None
+
+                return data, content_type
+
+    except Exception as e:
+        logging.warning("Не удалось скачать изображение %s: %s", url, e)
+        return None
 
 
 def search_videos(query):
@@ -346,23 +394,49 @@ async def handle_request(message: types.Message):
                 return
 
             random.shuffle(urls)
+            sent = False
+
             for url in urls[:20]:
-                try:
-                    if is_gif:
-                        await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
-                    else:
-                        await message.answer_photo(photo=url, caption=f"📸 «{query}»")
-                except Exception as e:
-                    logging.info(f"Пропуск URL ({url}): {e}")
+                downloaded = await download_image(url, is_gif=is_gif)
+                if not downloaded:
                     continue
 
+                data, content_type = downloaded
+                try:
+                    if is_gif:
+                        file = BufferedInputFile(data, filename="result.gif")
+                        await message.answer_animation(
+                            animation=file,
+                            caption=f"🎞 «{query}»",
+                        )
+                    else:
+                        # Telegram принимает фото в JPEG/PNG. Некоторые сайты
+                        # могут отдавать другие форматы, такие ссылки пропускаем.
+                        if content_type not in ("image/jpeg", "image/jpg", "image/png"):
+                            logging.info("Пропуск неподдерживаемого формата фото: %s", content_type)
+                            continue
+                        extension = "png" if content_type == "image/png" else "jpg"
+                        file = BufferedInputFile(data, filename=f"result.{extension}")
+                        await message.answer_photo(
+                            photo=file,
+                            caption=f"📸 «{query}»",
+                        )
+
+                    sent = True
+                    break
+                except Exception as e:
+                    logging.warning("Ошибка отправки изображения (%s): %s", url, e)
+                    continue
+
+            if sent:
                 try:
                     await wait_msg.delete()
                 except Exception:
                     pass
-                return
-
-            await wait_msg.edit_text("Не удалось отправить картинку. Попробуй другой запрос!")
+            else:
+                await wait_msg.edit_text(
+                    "Не удалось загрузить картинку. Попробуй другой запрос!"
+                )
 
         elif intent == "video":
             videos = await asyncio.to_thread(search_videos, query)
