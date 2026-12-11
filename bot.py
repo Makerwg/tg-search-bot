@@ -6,11 +6,11 @@ import os
 import random
 import re
 
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, BufferedInputFile
-import aiohttp
+from aiogram.types import BufferedInputFile, KeyboardButton, ReplyKeyboardMarkup
 from ddgs import DDGS
 from openai import AsyncOpenAI
 
@@ -168,35 +168,44 @@ def clean_query(text):
 
 
 # ------------------------------------------------------------------- поиск
+def _to_int(val):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+
 def search_ddgs_images(query, is_gif=False):
-    for attempt in range(2):
-        try:
-            with DDGS(timeout=15) as ddgs:
-                results = list(ddgs.images(
-                    query=query,
-                    region="ru-ru",
-                    safesearch="moderate",
-                    type_image="gif" if is_gif else None,
-                    max_results=35,
-                ))
-            urls = []
-            for item in results:
-                url = item.get("image", "")
-                if not url.startswith("https://"):
-                    continue
-                if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
-                    continue
-                if url.lower().endswith((".svg", ".ico", ".webp")):
-                    continue
-                w = item.get("width") or 0
-                h = item.get("height") or 0
-                if not is_gif and (w and w < 250 or h and h < 250):
-                    continue
-                urls.append(url)
-            if urls:
-                return urls
-        except Exception as e:
-            logging.warning(f"DDGS картинки, попытка {attempt + 1}: {e}")
+    for backend in ("bing", "duckduckgo"):
+        for attempt in range(2):
+            try:
+                with DDGS(timeout=15) as ddgs:
+                    results = list(ddgs.images(
+                        query=query,
+                        region="ru-ru",
+                        safesearch="moderate",
+                        type_image="gif" if is_gif else None,
+                        backend=backend,
+                        max_results=35,
+                    ))
+                urls = []
+                for item in results:
+                    url = item.get("image", "")
+                    if not isinstance(url, str) or not url.startswith("https://"):
+                        continue
+                    if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
+                        continue
+                    if url.lower().endswith((".svg", ".ico", ".webp")):
+                        continue
+                    w = _to_int(item.get("width"))
+                    h = _to_int(item.get("height"))
+                    if not is_gif and ((w and w < 250) or (h and h < 250)):
+                        continue
+                    urls.append(url)
+                if urls:
+                    return urls
+            except Exception as e:
+                logging.warning(f"DDGS картинки ({backend}, попытка {attempt + 1}): {e}")
     return []
 
 
