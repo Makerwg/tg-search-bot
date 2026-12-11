@@ -170,8 +170,8 @@ def search_ddgs_images(query, is_gif=False):
                     query=query,
                     region="ru-ru",
                     safesearch="moderate",
-                    type_image="gif" if is_gif else "photo",
-                    max_results=25,
+                    type_image="gif" if is_gif else None,
+                    max_results=30,
                 ))
             urls = []
             for item in results:
@@ -184,7 +184,7 @@ def search_ddgs_images(query, is_gif=False):
                     continue
                 w = item.get("width") or 0
                 h = item.get("height") or 0
-                if not is_gif and (w and w < 300 or h and h < 300):
+                if not is_gif and (w and w < 250 or h and h < 250):
                     continue
                 urls.append(url)
             if urls:
@@ -235,14 +235,17 @@ async def search_commons_images(query, is_gif=False):
 
 
 async def download_media(url, is_gif=False):
+    parsed = re.match(r"^(https?://[^/]+)", url)
+    referer = (parsed.group(1) + "/") if parsed else "https://duckduckgo.com/"
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         ),
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Referer": referer,
     }
-    timeout = aiohttp.ClientTimeout(total=10)
+    timeout = aiohttp.ClientTimeout(total=12)
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             async with session.get(url, allow_redirects=True) as resp:
@@ -251,8 +254,11 @@ async def download_media(url, is_gif=False):
                 ctype = resp.headers.get("Content-Type", "").lower()
                 if not ctype.startswith("image/"):
                     return None
+                clen = resp.headers.get("Content-Length")
+                if clen and clen.isdigit() and int(clen) > 8 * 1024 * 1024:
+                    return None
                 data = await resp.read()
-                if len(data) < 5000 or len(data) > 10 * 1024 * 1024:
+                if len(data) < 3000 or len(data) > 8 * 1024 * 1024:
                     return None
                 ext = "gif" if (is_gif or "gif" in ctype) else "jpg"
                 return BufferedInputFile(data, filename=f"image.{ext}")
@@ -408,7 +414,7 @@ async def handle_request(message: types.Message):
                 return
 
             random.shuffle(urls)
-            for url in urls[:10]:
+            for url in urls[:15]:
                 media_file = await download_media(url, is_gif=is_gif)
                 if not media_file:
                     continue
