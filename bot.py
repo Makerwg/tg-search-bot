@@ -294,9 +294,9 @@ def _image_relevance(query, item):
         return 0.0
     ratio = hits / len(tokens)
     if len(tokens) >= 2 and hits < 2:
-        ratio *= 0.35
+        ratio = max(0.25, ratio * 0.5)
     if hits >= 2:
-        ratio += 0.5
+        ratio += 0.6
     return ratio
 
 
@@ -342,7 +342,7 @@ def _ddgs_collect(queries, is_gif=False):
             if not is_gif and ((width and width < 220) or (height and height < 180)):
                 continue
             score = _image_relevance(query, item)
-            if score >= 0.25 and (url not in found or score > found[url][0]):
+            if score >= 0.2 and (url not in found or score > found[url][0]):
                 found[url] = (score, url)
         if len(found) >= 8:
             break
@@ -431,11 +431,18 @@ async def download_bytes(url):
             return data
 
 
-async def try_send_photos(message, urls, caption):
+async def try_send_photos(message, urls, caption, fallback_url=False):
     for url in urls[:8]:
         try:
-            data = await download_bytes(url)
-            await message.answer_photo(BufferedInputFile(data, filename="search-result.jpg"), caption=caption)
+            try:
+                data = await download_bytes(url)
+                photo = BufferedInputFile(data, filename="search-result.jpg")
+            except Exception as dl_exc:
+                if not fallback_url:
+                    raise
+                logging.info("Скачивание не удалось (%s), пробуем прямой URL %s", dl_exc, url)
+                photo = url
+            await message.answer_photo(photo=photo, caption=caption)
             return True
         except Exception as exc:
             logging.info("Не удалось отправить фото %s: %s", url, exc)
@@ -632,7 +639,7 @@ async def handle_request(message: types.Message):
                     queries = [en_query, ru_query]
 
                 urls = await asyncio.to_thread(_ddgs_collect, queries, False)
-                sent = await try_send_photos(message, urls, f"📸 «{safe_query}»")
+                sent = await try_send_photos(message, urls, f"📸 «{safe_query}»", fallback_url=True)
 
                 if not sent:
                     for wiki_query in (en_query, ru_query):
