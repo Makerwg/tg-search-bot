@@ -104,6 +104,12 @@ NOISE_URL_TOKENS = (
     "avatar",
 )
 
+# Слова, по которым нельзя судить, что картинка подходит (слишком общие)
+WEAK_KEY_WORDS = {
+    "все", "сериал", "сериала", "фильм", "фильма", "игра", "игры",
+    "series", "movie", "film", "show", "game", "the", "and", "tv",
+}
+
 
 # ---------------------------------------------------------------- математика
 def fmt_number(value):
@@ -261,10 +267,11 @@ def _has_noise_in_url(url, query_lower):
     return False
 
 
-def search_ddgs_images(queries, is_gif=False):
+def _ddgs_collect(queries, is_gif=False):
     """queries: список запросов (русский и английский).
-    Сначала отдаёт результаты с совпадением слов в заголовке;
-    если совпадений по заголовкам нет, возвращает чистые результаты без шума."""
+    Возвращает (matched, fallback):
+    matched: картинки, в заголовке которых есть слова запроса (лучшие первыми);
+    fallback: любые чистые картинки без шума (могут быть не по теме)."""
     if isinstance(queries, str):
         queries = [queries]
 
@@ -272,6 +279,8 @@ def search_ddgs_images(queries, is_gif=False):
     keys = set()
     for q in queries:
         for w in re.findall(r"[а-яёa-z0-9]{3,}", q.lower()):
+            if w in WEAK_KEY_WORDS:
+                continue
             keys.add(w[:-2] if len(w) >= 6 else w)
 
     matched = {}
@@ -322,9 +331,13 @@ def search_ddgs_images(queries, is_gif=False):
         if len(matched) >= 8:
             break
 
-    if matched:
-        return sorted(matched, key=lambda u: -matched[u])
-    return fallback[:15]
+    return sorted(matched, key=lambda u: -matched[u]), fallback[:15]
+
+
+def search_ddgs_images(queries, is_gif=False):
+    """Старое поведение (для гифок): совпавшие по заголовку, а если их нет, любые чистые."""
+    matched, fallback = _ddgs_collect(queries, is_gif)
+    return matched or fallback
 
 
 async def normalize_image_query(query):
@@ -341,8 +354,12 @@ async def normalize_image_query(query):
                     "role": "system",
                     "content": (
                         "Преобразуй запрос в короткий точный поисковый запрос для картинок. "
-                        "Учитывай названия фильмов, сериалов, игр и мемов (например: 'во все тяжкие' -> 'Во все тяжкие | Breaking Bad'), "
-                        "исправляй опечатки и сленг. "
+                        "Учитывай названия фильмов, сериалов, игр и мемов, исправляй опечатки и сленг. "
+                        "Если в запросе есть слово «сериал», «фильм», «мультфильм» или «игра», обязательно сохрани его "
+                        "в обоих вариантах (в английском: TV series, movie, cartoon, video game), "
+                        "чтобы название не спутали с обычным выражением. "
+                        "Пример: 'сериал во все тяжкие' -> 'Во все тяжкие сериал | Breaking Bad TV series'. "
+                        "Если слова нет, но это явно название, добавь тип сам. "
                         "Ответь в формате: русский запрос | english query. "
                         "Только эта строка, без пояснений."
                     ),
@@ -659,9 +676,9 @@ async def handle_request(message: types.Message):
             logging.info(f"Фото: '{query}' -> ru='{ru_q}', en='{en_q}'")
 
             # 1) Веб-картинки: понимают конкретные названия, людей, сериалы
-            queries = [q for q in (ru_q, en_q) if q]
-            ddg_urls = await asyncio.to_thread(search_ddgs_images, queries, False)
-            done = await try_send_photos(message, ddg_urls[:12], f"📸 «{query}»", fallback_url=True)
+            queries = [q for q in (en_q, ru_q) if q]
+            ddg_matched, ddg_fallback = await asyncio.to_thread(_ddgs_collect, queries, False)
+            done = await try_send_photos(message, ddg_matched[:12], f"📸 «{query}»", fallback_url=True)
 
             # 2) Wikimedia: люди, места, достопримечательности
             if not done:
@@ -678,6 +695,11 @@ async def handle_request(message: types.Message):
                 random.shuffle(head)
                 pix = head + pix[10:]
                 done = await try_send_photos(message, pix[:6], f"📸 «{query}» · Pixabay")
+
+            # 4) Последний шанс: любые чистые картинки из ddgs (могут быть не по теме).
+            # Если не хочешь рисковать неподходящими фото, удали этот блок.
+            if not done:
+                done = await try_send_photos(message, ddg_fallback[:10], f"📸 «{query}»", fallback_url=True)
 
             if done:
                 try:
