@@ -376,9 +376,10 @@ async def search_pixabay(query, lang="en"):
 async def search_wikimedia(query):
     if not query:
         return []
+    clean_q = re.sub(r"\b(television|series|show|tv|movie|film|poster|cast)\b", "", query, flags=re.I).strip() or query
     params = {
         "action": "query", "format": "json", "generator": "search",
-        "gsrnamespace": 6, "gsrsearch": query, "gsrlimit": 12,
+        "gsrnamespace": 6, "gsrsearch": clean_q, "gsrlimit": 15,
         "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": 1200,
     }
     try:
@@ -389,17 +390,17 @@ async def search_wikimedia(query):
                 if response.status != 200:
                     return []
                 data = await response.json()
-        tokens = _meaningful_tokens(query)
+        tokens = _meaningful_tokens(clean_q)
         candidates = []
         for page in data.get("query", {}).get("pages", {}).values():
             title = str(page.get("title", "")).lower()
             matches = sum(1 for token in tokens if token in title)
-            if tokens and matches < min(2, len(tokens)):
+            if tokens and matches < 1:
                 continue
             info = (page.get("imageinfo") or [{}])[0]
             if info.get("mime") not in ("image/jpeg", "image/png"):
                 continue
-            if _to_int(info.get("width")) < 400 or _to_int(info.get("height")) < 250:
+            if _to_int(info.get("width")) < 350 or _to_int(info.get("height")) < 220:
                 continue
             url = info.get("thumburl") or info.get("url")
             if url:
