@@ -435,13 +435,13 @@ def _ddgs_collect(queries, is_gif=False):
                     url_hits = sum(1 for k in ks if k in url_lower)
                     hits = max(title_hits, url_hits)
                     ratio = hits / len(ks)
+                    if len(ks) >= 2 and hits < 2:
+                        ratio *= 0.4
                     if hits >= 2:
                         ratio += 1.0
-                    elif hits == 1:
-                        ratio += 0.35
                     best_score = max(best_score, ratio)
 
-                if best_score >= 0.2 and url not in matched:
+                if best_score >= 0.35 and url not in matched:
                     matched[url] = best_score
 
             if len(matched) >= 8:
