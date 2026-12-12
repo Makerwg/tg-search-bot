@@ -38,7 +38,69 @@ CONTEXT_HINTS = (
     "его", "её", "ее", "их", "этого", "этой", "эти", "того", "той", "тех",
     "лучшего", "лучший", "лучшая", "лучшие", "самого", "самый", "самая",
     "первого", "первый", "последнего", "последний", "выше", "раньше", "прошлого",
+    "сериал", "сериала", "фильм", "фильма", "писал", "питсал", "упоминал",
+    "говорил", "назвал", "которого", "который", "которое",
 )
+
+
+def remember_turn(user_id, question, answer=""):
+    items = user_history.setdefault(user_id, [])
+    items.append({"q": (question or "")[:200], "a": (answer or "")[:800]})
+    user_history[user_id] = items[-3:]
+
+
+def _looks_contextual(query):
+    words = set(re.findall(r"[а-яёa-z0-9]+", query.lower()))
+    if words & set(CONTEXT_HINTS):
+        return True
+    return any(w.startswith(("котор", "писа", "питс", "упомин")) for w in words)
+
+
+async def resolve_contextual_query(user_id, query):
+    """Если запрос ссылается на прошлый диалог («этого сериала», «про который ты писал»),
+    подставляет конкретное название из истории."""
+    history = user_history.get(user_id)
+    if not ai or not history or not _looks_contextual(query):
+        return query
+
+    ctx_lines = []
+    for turn in history[-2:]:
+        if turn.get("q"):
+            ctx_lines.append(f"Пользователь: {turn['q']}")
+        if turn.get("a"):
+            ctx_lines.append(f"Бот: {turn['a']}")
+    context_text = "\n".join(ctx_lines)
+
+    try:
+        resp = await ai.chat.completions.create(
+            model=AI_MODEL,
+            max_tokens=100,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "По контексту переписки определи конкретное название фильма, сериала, "
+                        "человека или объекта, о котором идёт речь. "
+                        "Верни ТОЛЬКО одно конкретное название (1-4 слова), без пояснений, "
+                        "без слов 'этого сериала/фильма' и без кавычек. "
+                        "Если вариантов несколько — выбери самый первый/основной из ответа бота."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Контекст:\n{context_text}\n\nЗапрос пользователя: {query}",
+                },
+            ],
+        )
+        resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«».,')
+        bad_phrases = {"этого сериала", "этого фильма", "лучшего сериала", "лучшего фильма", "сериал", "фильм"}
+        if resolved and resolved.lower() not in bad_phrases and len(resolved) <= 80:
+            logging.info(f"Контекст для user={user_id}: '{query}' -> '{resolved}'")
+            return resolved
+    except Exception as e:
+        logging.warning(f"Разрешение контекста: {e}")
+
+    return query
 
 MODE_BUTTONS = {
     "🧠 Авто": "auto",
