@@ -418,30 +418,30 @@ def _ddgs_collect(queries, is_gif=False):
                     continue
                 if any(bad in url.lower() for bad in BAD_IMAGE_DOMAINS):
                     continue
-                if url.lower().endswith((".svg", ".ico", ".webp")):
+                if url.lower().endswith((".svg", ".ico")):
                     continue
                 if _has_noise_in_url(url, query_blob):
                     continue
                 w = _to_int(item.get("width"))
                 h = _to_int(item.get("height"))
-                if not is_gif and ((w and w < 250) or (h and h < 250)):
+                if not is_gif and ((w and w < 200) or (h and h < 200)):
                     continue
 
                 title = str(item.get("title", "")).lower()
                 url_lower = url.lower()
                 best_score = 0.0
                 for ks in key_sets:
-                    hits = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
-                    if hits == 0:
-                        url_hits = sum(1 for k in ks if k in url_lower)
-                        if url_hits >= 2:
-                            hits = url_hits
+                    title_hits = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
+                    url_hits = sum(1 for k in ks if k in url_lower)
+                    hits = max(title_hits, url_hits)
                     ratio = hits / len(ks)
                     if hits >= 2:
                         ratio += 1.0
+                    elif hits == 1:
+                        ratio += 0.35
                     best_score = max(best_score, ratio)
 
-                if best_score >= 0.25 and url not in matched:
+                if best_score >= 0.2 and url not in matched:
                     matched[url] = best_score
 
             if len(matched) >= 8:
