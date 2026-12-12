@@ -117,6 +117,7 @@ IGNORE_RELEVANCE_WORDS = {
 BAD_IMAGE_DOMAINS = ("bing.com", "microsoft.com", "gstatic.com", "googleusercontent.com", "wikimedia.org", "wikipedia.org")
 NOISE_URL_TOKENS = ("wave", "waves", "wallpaper", "background", "abstract", "placeholder", "icon", "logo", "avatar")
 WEAK_KEY_WORDS = {"все", "сериал", "сериала", "фильм", "фильма", "игра", "игры", "series", "movie", "film", "show", "game", "the", "and", "tv"}
+SPAM_NOISE_WORDS = {"cricket", "odi", "squad", "england", "india", "match", "scorecard", "batting", "bowling"}
 
 
 def strip_markup(text):
@@ -276,6 +277,9 @@ def _image_relevance(query, item):
     source = str(item.get("source") or "")
     url = str(item.get("image") or "")
     haystack = f"{title} {source} {urlparse(url).path}".lower()
+    hay_words = set(re.findall(r"[а-яёa-z0-9]+", haystack))
+    if hay_words & SPAM_NOISE_WORDS:
+        return 0.0
     tokens = _meaningful_tokens(query)
     if not tokens:
         return 0.0
@@ -286,11 +290,14 @@ def _image_relevance(query, item):
             variants.update({token[:-1], token[:-2]})
         if any(v and v in haystack for v in variants):
             hits += 1
+    if hits == 0:
+        return 0.0
+    ratio = hits / len(tokens)
     if len(tokens) >= 2 and hits < 2:
-        return 0.0
-    if len(tokens) == 1 and hits < 1:
-        return 0.0
-    return hits / len(tokens)
+        ratio *= 0.35
+    if hits >= 2:
+        ratio += 0.5
+    return ratio
 
 
 def _has_noise_in_url(url, query):
@@ -310,36 +317,33 @@ def _ddgs_collect(queries, is_gif=False):
     found = {}
     for query in [q.strip() for q in queries if q and q.strip()][:3]:
         region = "ru-ru" if re.search(r"[а-яё]", query.lower()) else "wt-wt"
-        for backend in ("bing", "duckduckgo"):
-            try:
-                with DDGS(timeout=8) as ddgs:
-                    results = list(ddgs.images(
-                        query=query,
-                        region=region,
-                        safesearch="moderate",
-                        type_image="gif" if is_gif else None,
-                        backend=backend,
-                        max_results=25,
-                    ))
-            except Exception as exc:
-                logging.warning("DDGS images %s / %s: %s", backend, query, exc)
+        try:
+            with DDGS(timeout=8) as ddgs:
+                results = list(ddgs.images(
+                    query=query,
+                    region=region,
+                    safesearch="moderate",
+                    type_image="gif" if is_gif else None,
+                    backend="bing",
+                    max_results=25,
+                ))
+        except Exception as exc:
+            logging.warning("DDGS images bing / %s: %s", query, exc)
+            continue
+        for item in results:
+            url = item.get("image", "")
+            if not isinstance(url, str) or not url.startswith("https://"):
                 continue
-            for item in results:
-                url = item.get("image", "")
-                if not isinstance(url, str) or not url.startswith("https://"):
-                    continue
-                if any(domain in url.lower() for domain in BAD_IMAGE_DOMAINS) or url.lower().endswith((".svg", ".ico")):
-                    continue
-                if _has_noise_in_url(url, query):
-                    continue
-                width, height = _to_int(item.get("width")), _to_int(item.get("height"))
-                if not is_gif and ((width and width < 220) or (height and height < 180)):
-                    continue
-                score = _image_relevance(query, item)
-                if score > 0 and (url not in found or score > found[url][0]):
-                    found[url] = (score, url)
-            if len(found) >= 8:
-                break
+            if any(domain in url.lower() for domain in BAD_IMAGE_DOMAINS) or url.lower().endswith((".svg", ".ico")):
+                continue
+            if _has_noise_in_url(url, query):
+                continue
+            width, height = _to_int(item.get("width")), _to_int(item.get("height"))
+            if not is_gif and ((width and width < 220) or (height and height < 180)):
+                continue
+            score = _image_relevance(query, item)
+            if score >= 0.25 and (url not in found or score > found[url][0]):
+                found[url] = (score, url)
         if len(found) >= 8:
             break
     return [row[1] for row in sorted(found.values(), key=lambda row: row[0], reverse=True)]
@@ -538,9 +542,9 @@ def is_relevant(query, results):
 
 
 def search_text(query):
-    for backend in ("brave", "startpage", "duckduckgo", "wikipedia", "auto"):
+    for backend in ("brave", "startpage", "wikipedia", "auto"):
         try:
-            with DDGS(timeout=8) as ddgs:
+            with DDGS(timeout=7) as ddgs:
                 results = list(ddgs.text(query=query, region="ru-ru", safesearch="moderate", backend=backend, max_results=5))
             if results and is_relevant(query, results):
                 logging.info("Текстовый поиск: %s", backend)
