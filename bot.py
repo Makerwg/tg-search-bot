@@ -793,6 +793,11 @@ async def handle_request(message: types.Message):
 
             queries = [q for q in (en_q, ru_q) if q]
             ddg_matched = await asyncio.to_thread(_ddgs_collect, queries, False)
+
+            if not ddg_matched and en_q:
+                extra_queries = [f"{en_q} poster", f"{en_q} cast"]
+                ddg_matched = await asyncio.to_thread(_ddgs_collect, extra_queries, False)
+
             done = await try_send_photos(message, ddg_matched, f"📸 «{query}»", fallback_url=True)
 
             if not done:
