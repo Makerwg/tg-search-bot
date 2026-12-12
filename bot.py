@@ -42,65 +42,15 @@ CONTEXT_HINTS = (
     "говорил", "назвал", "которого", "который", "которое",
 )
 
+PRONOUN_ONLY = {
+    "его", "её", "ее", "их", "он", "она", "оно", "они",
+    "это", "этот", "эта", "эти", "того", "той", "тех",
+}
 
-def remember_turn(user_id, question, answer=""):
-    items = user_history.setdefault(user_id, [])
-    items.append({"q": (question or "")[:200], "a": (answer or "")[:800]})
-    user_history[user_id] = items[-3:]
-
-
-def _looks_contextual(query):
-    words = set(re.findall(r"[а-яёa-z0-9]+", query.lower()))
-    if words & set(CONTEXT_HINTS):
-        return True
-    return any(w.startswith(("котор", "писа", "питс", "упомин")) for w in words)
-
-
-async def resolve_contextual_query(user_id, query):
-    """Если запрос ссылается на прошлый диалог («этого сериала», «про который ты писал»),
-    подставляет конкретное название из истории."""
-    history = user_history.get(user_id)
-    if not ai or not history or not _looks_contextual(query):
-        return query
-
-    ctx_lines = []
-    for turn in history[-2:]:
-        if turn.get("q"):
-            ctx_lines.append(f"Пользователь: {turn['q']}")
-        if turn.get("a"):
-            ctx_lines.append(f"Бот: {turn['a']}")
-    context_text = "\n".join(ctx_lines)
-
-    try:
-        resp = await ai.chat.completions.create(
-            model=AI_MODEL,
-            max_tokens=100,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "По контексту переписки определи конкретное название фильма, сериала, "
-                        "человека или объекта, о котором идёт речь. "
-                        "Верни ТОЛЬКО одно конкретное название (1-4 слова), без пояснений, "
-                        "без слов 'этого сериала/фильма' и без кавычек. "
-                        "Если вариантов несколько — выбери самый первый/основной из ответа бота."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": f"Контекст:\n{context_text}\n\nЗапрос пользователя: {query}",
-                },
-            ],
-        )
-        resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«».,')
-        bad_phrases = {"этого сериала", "этого фильма", "лучшего сериала", "лучшего фильма", "сериал", "фильм"}
-        if resolved and resolved.lower() not in bad_phrases and len(resolved) <= 80:
-            logging.info(f"Контекст для user={user_id}: '{query}' -> '{resolved}'")
-            return resolved
-    except Exception as e:
-        logging.warning(f"Разрешение контекста: {e}")
-
-    return query
+QUESTION_STARTERS = (
+    "выбери", "назови", "посоветуй", "подскажи", "расскажи",
+    "какой", "какая", "какое", "какие", "кто", "что", "почему", "зачем", "сколько", "когда",
+)
 
 MODE_BUTTONS = {
     "🧠 Авто": "auto",
@@ -176,21 +126,25 @@ WEAK_KEY_WORDS = {
 # ------------------------------------------------------------ история диалога
 def remember_turn(user_id, question, answer=""):
     items = user_history.setdefault(user_id, [])
-    items.append({"q": (question or "")[:200], "a": (answer or "")[:600]})
+    items.append({"q": (question or "")[:200], "a": (answer or "")[:800]})
     user_history[user_id] = items[-3:]
 
 
 def _looks_contextual(query):
     words = set(re.findall(r"[а-яёa-z0-9]+", query.lower()))
-    return bool(words & set(CONTEXT_HINTS))
+    if words & set(CONTEXT_HINTS):
+        return True
+    return any(w.startswith(("котор", "писа", "питс", "упомин")) for w in words)
 
 
-async def resolve_contextual_query(user_id, query):
-    """Если запрос ссылается на прошлый диалог («лучшего сериала», «его»),
-    подставляет конкретный объект/название из истории."""
+async def resolve_contextual_query(user_id, raw_text, cleaned_query):
+    """Если запрос ссылается на прошлый диалог, подставляет конкретное название из истории."""
     history = user_history.get(user_id)
-    if not ai or not history or not _looks_contextual(query):
-        return query
+    if not ai or not history:
+        return cleaned_query
+
+    if not (_looks_contextual(raw_text) or cleaned_query.lower() in PRONOUN_ONLY):
+        return cleaned_query
 
     ctx_lines = []
     for turn in history[-2:]:
@@ -203,31 +157,35 @@ async def resolve_contextual_query(user_id, query):
     try:
         resp = await ai.chat.completions.create(
             model=AI_MODEL,
-            max_tokens=120,
+            max_tokens=100,
             messages=[
                 {
                     "role": "system",
                     "content": (
-                        "По контексту переписки определи, какой конкретный объект, фильм, сериал, "
-                        "человека или вещь имеет в виду текущий запрос пользователя. "
-                        "Верни только короткий поисковый запрос (1-5 слов) без пояснений и кавычек. "
-                        "Если в контексте упоминается несколько вариантов, выбери самый яркий/первый упомянутый."
+                        "По контексту переписки определи конкретное название фильма, сериала, "
+                        "человека или объекта, о котором идёт речь в запросе пользователя. "
+                        "Верни ТОЛЬКО одно конкретное название (1-4 слова) без кавычек, точек и пояснений. "
+                        "Никогда не возвращай местоимения ('его', 'это', 'он', 'сериал', 'фильм'). "
+                        "Если вариантов несколько — выбери самый первый упомянутый."
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Контекст:\n{context_text}\n\nТекущий запрос: {query}",
+                    "content": f"Контекст:\n{context_text}\n\nЗапрос пользователя: {raw_text}",
                 },
             ],
         )
-        resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«»')
-        if resolved and len(resolved) <= 80:
-            logging.info(f"Контекст для user={user_id}: '{query}' -> '{resolved}'")
+        resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«».,!?')
+        bad_words = PRONOUN_ONLY | {
+            "этого сериала", "этого фильма", "лучшего сериала", "лучшего фильма", "сериал", "фильм"
+        }
+        if resolved and resolved.lower() not in bad_words and len(resolved) <= 80:
+            logging.info(f"Контекст для user={user_id}: '{raw_text}' -> '{resolved}'")
             return resolved
     except Exception as e:
         logging.warning(f"Разрешение контекста: {e}")
 
-    return query
+    return "" if cleaned_query.lower() in PRONOUN_ONLY else cleaned_query
 
 
 # ---------------------------------------------------------------- математика
@@ -286,6 +244,11 @@ def detect_intent(text, current_mode):
         return "video"
     if any(w in words for w in NEWS_TRIGGERS):
         return "news"
+
+    if current_mode == "photo":
+        if "?" in text or (words and words[0] in QUESTION_STARTERS and not any(w in words for w in PHOTO_TRIGGERS)):
+            return "text"
+        return "photo"
 
     if current_mode != "auto":
         return current_mode
@@ -774,7 +737,10 @@ async def handle_request(message: types.Message):
     intent = detect_intent(message.text, current_mode)
     query = clean_query(message.text) if intent in ("photo", "gif", "video", "news") else message.text.strip()
     if intent in ("photo", "gif", "video"):
-        query = await resolve_contextual_query(user_id, query)
+        query = await resolve_contextual_query(user_id, message.text.strip(), query)
+        if not query:
+            await message.answer("Уточни, о ком или о чём именно прислать фото/видео 🙂")
+            return
     safe_query = html.escape(query)
 
     status_map = {
