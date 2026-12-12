@@ -165,7 +165,8 @@ async def resolve_contextual_query(user_id, raw_text, cleaned_query):
                         "По контексту переписки определи конкретное название фильма, сериала, "
                         "человека или объекта, о котором идёт речь в запросе пользователя. "
                         "Верни ТОЛЬКО одно конкретное название (1-4 слова) без кавычек, точек и пояснений. "
-                        "Никогда не возвращай местоимения ('его', 'это', 'он', 'сериал', 'фильм'). "
+                        "Никогда не возвращай местоимения ('его', 'это', 'он', 'сериал', 'фильм') "
+                        "или одиночные буквы/инициалы. "
                         "Если вариантов несколько — выбери самый первый упомянутый."
                     ),
                 },
@@ -179,7 +180,14 @@ async def resolve_contextual_query(user_id, raw_text, cleaned_query):
         bad_words = PRONOUN_ONLY | {
             "этого сериала", "этого фильма", "лучшего сериала", "лучшего фильма", "сериал", "фильм"
         }
-        if resolved and resolved.lower() not in bad_words and len(resolved) <= 80:
+        has_real_word = bool(re.findall(r"[а-яёa-z0-9]{3,}", resolved.lower()))
+        if (
+            resolved
+            and has_real_word
+            and len(resolved) >= 2
+            and resolved.lower() not in bad_words
+            and len(resolved) <= 80
+        ):
             logging.info(f"Контекст для user={user_id}: '{raw_text}' -> '{resolved}'")
             return resolved
     except Exception as e:
@@ -280,7 +288,7 @@ def _query_stems(query):
 
 
 async def search_pixabay(query, lang="ru"):
-    if not PIXABAY_API_KEY:
+    if not PIXABAY_API_KEY or len(query.strip()) < 3:
         return []
     params = {
         "key": PIXABAY_API_KEY,
