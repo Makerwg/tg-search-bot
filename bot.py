@@ -137,10 +137,25 @@ def _looks_contextual(query):
     return any(w.startswith(("котор", "писа", "питс", "упомин")) for w in words)
 
 
+def _extract_title_from_history(history):
+    """Запасной вариант без ИИ: достаёт название в кавычках или скобках из прошлого ответа."""
+    for turn in reversed(history[-2:]):
+        ans = turn.get("a") or ""
+        m_ru = re.search(r"«([^»]{2,60})»", ans)
+        m_en = re.search(r"\(([A-Za-z0-9][A-Za-z0-9\s:'\-]{2,60})\)", ans)
+        if m_en and m_ru:
+            return f"{m_en.group(1).strip()} | {m_ru.group(1).strip()}"
+        if m_en:
+            return m_en.group(1).strip()
+        if m_ru:
+            return m_ru.group(1).strip()
+    return ""
+
+
 async def resolve_contextual_query(user_id, raw_text, cleaned_query):
     """Если запрос ссылается на прошлый диалог, подставляет конкретное название из истории."""
     history = user_history.get(user_id)
-    if not ai or not history:
+    if not history:
         return cleaned_query
 
     if not (_looks_contextual(raw_text) or cleaned_query.lower() in PRONOUN_ONLY):
@@ -154,44 +169,51 @@ async def resolve_contextual_query(user_id, raw_text, cleaned_query):
             ctx_lines.append(f"Бот: {turn['a']}")
     context_text = "\n".join(ctx_lines)
 
-    try:
-        resp = await ai.chat.completions.create(
-            model=AI_MODEL,
-            max_tokens=100,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "По контексту переписки определи конкретное название фильма, сериала, "
-                        "человека или объекта, о котором идёт речь в запросе пользователя. "
-                        "Верни ТОЛЬКО одно конкретное название (1-4 слова) без кавычек, точек и пояснений. "
-                        "Никогда не возвращай местоимения ('его', 'это', 'он', 'сериал', 'фильм') "
-                        "или одиночные буквы/инициалы. "
-                        "Если вариантов несколько — выбери самый первый упомянутый."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": f"Контекст:\n{context_text}\n\nЗапрос пользователя: {raw_text}",
-                },
-            ],
-        )
-        resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«».,!?')
-        bad_words = PRONOUN_ONLY | {
-            "этого сериала", "этого фильма", "лучшего сериала", "лучшего фильма", "сериал", "фильм"
-        }
-        has_real_word = bool(re.findall(r"[а-яёa-z0-9]{3,}", resolved.lower()))
-        if (
-            resolved
-            and has_real_word
-            and len(resolved) >= 2
-            and resolved.lower() not in bad_words
-            and len(resolved) <= 80
-        ):
-            logging.info(f"Контекст для user={user_id}: '{raw_text}' -> '{resolved}'")
-            return resolved
-    except Exception as e:
-        logging.warning(f"Разрешение контекста: {e}")
+    bad_words = PRONOUN_ONLY | {
+        "этого сериала", "этого фильма", "лучшего сериала", "лучшего фильма", "сериал", "фильм"
+    }
+
+    if ai:
+        try:
+            resp = await ai.chat.completions.create(
+                model=AI_MODEL,
+                max_tokens=100,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "По контексту переписки определи конкретное название фильма, сериала, "
+                            "человека или объекта, о котором идёт речь в запросе пользователя. "
+                            "Верни ТОЛЬКО одно конкретное название (1-4 слова) без кавычек, точек и пояснений. "
+                            "Никогда не возвращай местоимения ('его', 'это', 'он', 'сериал', 'фильм') "
+                            "или одиночные буквы/инициалы. "
+                            "Если вариантов несколько — выбери самый первый упомянутый."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Контекст:\n{context_text}\n\nЗапрос пользователя: {raw_text}",
+                    },
+                ],
+            )
+            resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«».,!?')
+            has_real_word = bool(re.findall(r"[а-яёa-z0-9]{3,}", resolved.lower()))
+            if (
+                resolved
+                and has_real_word
+                and len(resolved) >= 2
+                and resolved.lower() not in bad_words
+                and len(resolved) <= 80
+            ):
+                logging.info(f"Контекст для user={user_id}: '{raw_text}' -> '{resolved}'")
+                return resolved
+        except Exception as e:
+            logging.warning(f"Разрешение контекста: {e}")
+
+    fallback_title = _extract_title_from_history(history)
+    if fallback_title:
+        logging.info(f"Контекст (fallback) для user={user_id}: '{raw_text}' -> '{fallback_title}'")
+        return fallback_title
 
     return "" if cleaned_query.lower() in PRONOUN_ONLY else cleaned_query
 
@@ -762,7 +784,11 @@ async def handle_request(message: types.Message):
 
     try:
         if intent == "photo":
-            ru_q, en_q = await normalize_image_query(query)
+            if "|" in query:
+                ru_part, en_part = [p.strip() for p in query.split("|", 1)]
+                ru_q, en_q = ru_part[:80], en_part[:80]
+            else:
+                ru_q, en_q = await normalize_image_query(query)
             logging.info(f"Фото: '{query}' -> ru='{ru_q}', en='{en_q}'")
 
             queries = [q for q in (en_q, ru_q) if q]
