@@ -270,19 +270,17 @@ def _has_noise_in_url(url, query_lower):
 def _ddgs_collect(queries, is_gif=False):
     """queries: список запросов (русский и английский).
     Возвращает (matched, fallback):
-    matched: картинки, в заголовке которых есть слова запроса (лучшие первыми);
-    fallback: любые чистые картинки без шума (могут быть не по теме)."""
+    matched: картинки с совпадением слов запроса в заголовке (лучшие первыми);
+    fallback: чистые картинки без явного шума."""
     if isinstance(queries, str):
         queries = [queries]
 
     query_blob = " ".join(queries).lower()
-    # Для каждого запроса (рус/англ) свой набор слов: заголовок картинки
-    # обычно на одном языке, поэтому считаем совпадение внутри одного запроса.
     key_sets = []
     for q in queries:
         ks = set()
         for w in re.findall(r"[а-яёa-z0-9]{3,}", q.lower()):
-            if w in WEAK_KEY_WORDS:
+            if w in WEAK_KEY_WORDS or w.isdigit():
                 continue
             ks.add(w[:-2] if len(w) >= 6 else w)
         if ks:
@@ -327,26 +325,23 @@ def _ddgs_collect(queries, is_gif=False):
                     fallback.append(url)
 
                 title = str(item.get("title", "")).lower()
-                # доля слов одного запроса, найденных в заголовке (берём лучший запрос)
-                ratio = 0.0
+                best_ratio = 0.0
                 for ks in key_sets:
                     hit = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
-                    ratio = max(ratio, hit / len(ks))
-                # нужно совпадение минимум половины слов, одного слова мало
-                # (иначе на «FNAF / Five Nights at Freddy's» находится афиша группы Five)
-                if ratio >= 0.5 and url not in matched:
-                    matched[url] = ratio
+                    best_ratio = max(best_ratio, hit / len(ks))
+                if best_ratio > 0 and url not in matched:
+                    matched[url] = best_ratio
 
-            if len(matched) >= 8:
+            if len(matched) >= 12:
                 break
-        if len(matched) >= 8:
+        if len(matched) >= 12:
             break
 
-    return sorted(matched, key=lambda u: -matched[u]), fallback[:15]
+    return sorted(matched, key=lambda u: -matched[u]), fallback[:12]
 
 
 def search_ddgs_images(queries, is_gif=False):
-    """Старое поведение (для гифок): совпавшие по заголовку, а если их нет, любые чистые."""
+    """Для гифок: совпавшие по заголовку, а если их нет, любые чистые."""
     matched, fallback = _ddgs_collect(queries, is_gif)
     return matched or fallback
 
@@ -686,22 +681,30 @@ async def handle_request(message: types.Message):
             ru_q, en_q = await normalize_image_query(query)
             logging.info(f"Фото: '{query}' -> ru='{ru_q}', en='{en_q}'")
 
-            # 1) Веб-картинки: понимают конкретные названия, людей, сериалы
-            queries = [q for q in (en_q, ru_q) if q]
+            # 1) Веб-картинки: сначала точные, затем короткие без «сериал/фильм/год»
+            short_en = re.sub(r"\b(tv series|series|movie|film|game|20\d\d|19\d\d)\b", "", en_q, flags=re.I).strip()
+            short_ru = re.sub(r"\b(сериал|фильм|игра|20\d\d|19\d\d)\b", "", ru_q, flags=re.I).strip()
+            queries = []
+            for q in (en_q, short_en, ru_q, short_ru):
+                if q and q not in queries:
+                    queries.append(q)
+
             ddg_matched, ddg_fallback = await asyncio.to_thread(_ddgs_collect, queries, False)
             done = await try_send_photos(message, ddg_matched[:12], f"📸 «{query}»", fallback_url=True)
+            if not done and ddg_fallback:
+                done = await try_send_photos(message, ddg_fallback[:6], f"📸 «{query}»", fallback_url=True)
 
             # 2) Wikimedia: люди, места, достопримечательности
             if not done:
-                wiki = await search_wikimedia(en_q or ru_q)
-                if not wiki and en_q and ru_q:
-                    wiki = await search_wikimedia(ru_q)
+                wiki = await search_wikimedia(short_en or en_q or short_ru or ru_q)
+                if not wiki and (short_ru or ru_q):
+                    wiki = await search_wikimedia(short_ru or ru_q)
                 done = await try_send_photos(message, wiki[:6], f"📸 «{query}» · Wikimedia Commons")
 
             # 3) Pixabay: запасной вариант для простых запросов (с фильтром по тегам)
             if not done:
-                pix = await search_pixabay(en_q, "en") if en_q else []
-                pix += [u for u in await search_pixabay(ru_q, "ru") if u not in pix]
+                pix = await search_pixabay(short_en or en_q, "en") if (short_en or en_q) else []
+                pix += [u for u in await search_pixabay(short_ru or ru_q, "ru") if u not in pix]
                 head = pix[:10]
                 random.shuffle(head)
                 pix = head + pix[10:]
