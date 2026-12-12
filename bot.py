@@ -32,6 +32,13 @@ ai = AsyncOpenAI(
 AI_MODEL = "openai/gpt-oss-120b"
 
 user_modes = {}
+user_history = {}  # {user_id: [{"q": ..., "a": ...}, ...]}
+
+CONTEXT_HINTS = (
+    "его", "её", "ее", "их", "этого", "этой", "эти", "того", "той", "тех",
+    "лучшего", "лучший", "лучшая", "лучшие", "самого", "самый", "самая",
+    "первого", "первый", "последнего", "последний", "выше", "раньше", "прошлого",
+)
 
 MODE_BUTTONS = {
     "🧠 Авто": "auto",
@@ -102,6 +109,63 @@ WEAK_KEY_WORDS = {
     "все", "сериал", "сериала", "фильм", "фильма", "игра", "игры",
     "series", "movie", "film", "show", "game", "the", "and", "tv",
 }
+
+
+# ------------------------------------------------------------ история диалога
+def remember_turn(user_id, question, answer=""):
+    items = user_history.setdefault(user_id, [])
+    items.append({"q": (question or "")[:200], "a": (answer or "")[:600]})
+    user_history[user_id] = items[-3:]
+
+
+def _looks_contextual(query):
+    words = set(re.findall(r"[а-яёa-z0-9]+", query.lower()))
+    return bool(words & set(CONTEXT_HINTS))
+
+
+async def resolve_contextual_query(user_id, query):
+    """Если запрос ссылается на прошлый диалог («лучшего сериала», «его»),
+    подставляет конкретный объект/название из истории."""
+    history = user_history.get(user_id)
+    if not ai or not history or not _looks_contextual(query):
+        return query
+
+    ctx_lines = []
+    for turn in history[-2:]:
+        if turn.get("q"):
+            ctx_lines.append(f"Пользователь: {turn['q']}")
+        if turn.get("a"):
+            ctx_lines.append(f"Бот: {turn['a']}")
+    context_text = "\n".join(ctx_lines)
+
+    try:
+        resp = await ai.chat.completions.create(
+            model=AI_MODEL,
+            max_tokens=120,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "По контексту переписки определи, какой конкретный объект, фильм, сериал, "
+                        "человека или вещь имеет в виду текущий запрос пользователя. "
+                        "Верни только короткий поисковый запрос (1-5 слов) без пояснений и кавычек. "
+                        "Если в контексте упоминается несколько вариантов, выбери самый яркий/первый упомянутый."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Контекст:\n{context_text}\n\nТекущий запрос: {query}",
+                },
+            ],
+        )
+        resolved = strip_markup(resp.choices[0].message.content or "").strip().strip('"«»')
+        if resolved and len(resolved) <= 80:
+            logging.info(f"Контекст для user={user_id}: '{query}' -> '{resolved}'")
+            return resolved
+    except Exception as e:
+        logging.warning(f"Разрешение контекста: {e}")
+
+    return query
 
 
 # ---------------------------------------------------------------- математика
@@ -600,6 +664,7 @@ async def answer_with_ai(question, results):
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     user_modes[message.from_user.id] = "auto"
+    user_history.pop(message.from_user.id, None)
     await message.answer(
         "Привет! Теперь я работаю в <b>🧠 Умном авто-режиме</b> и сам понимаю, что тебе нужно:\n\n"
         "🧮 <b>Математика:</b> «корень из 17» или «125 * 48» — посчитаю сам\n"
@@ -626,14 +691,18 @@ async def handle_request(message: types.Message):
     if not message.text:
         return
 
+    user_id = message.from_user.id
     math_answer = try_solve_math(message.text)
     if math_answer:
+        remember_turn(user_id, message.text, math_answer)
         await message.answer(math_answer, parse_mode="HTML")
         return
 
-    current_mode = user_modes.get(message.from_user.id, "auto")
+    current_mode = user_modes.get(user_id, "auto")
     intent = detect_intent(message.text, current_mode)
     query = clean_query(message.text) if intent in ("photo", "gif", "video", "news") else message.text.strip()
+    if intent in ("photo", "gif", "video"):
+        query = await resolve_contextual_query(user_id, query)
     safe_query = html.escape(query)
 
     status_map = {
@@ -668,6 +737,7 @@ async def handle_request(message: types.Message):
                 done = await try_send_photos(message, head, f"📸 «{query}» · Pixabay")
 
             if done:
+                remember_turn(user_id, message.text, f"Фото по запросу: {query}")
                 try:
                     await wait_msg.delete()
                 except Exception:
@@ -694,6 +764,7 @@ async def handle_request(message: types.Message):
                 except Exception as e:
                     logging.info(f"GIF, пропуск {url}: {e}")
                     continue
+                remember_turn(user_id, message.text, f"Гифка по запросу: {query}")
                 try:
                     await wait_msg.delete()
                 except Exception:
@@ -712,6 +783,7 @@ async def handle_request(message: types.Message):
                         f"• <a href=\"{link}\">{html.escape(v['title'])}</a> "
                         f"<i>({html.escape(v['channel'])})</i>"
                     )
+                remember_turn(user_id, message.text, f"Видео по запросу: {query}")
                 await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
                 return
 
@@ -728,6 +800,7 @@ async def handle_request(message: types.Message):
                 dur_str = f" ({html.escape(str(duration))})" if duration else ""
                 lines.append(f"• <a href=\"{link}\">{title}</a>{dur_str}")
 
+            remember_turn(user_id, message.text, f"Видео по запросу: {query}")
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
 
         elif intent == "news":
@@ -744,6 +817,7 @@ async def handle_request(message: types.Message):
                 src_str = f" <i>({source})</i>" if source else ""
                 lines.append(f"• <a href=\"{link}\">{title}</a>{src_str}")
 
+            remember_turn(user_id, message.text, f"Новости по теме: {query}")
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
         elif intent == "text":
@@ -757,6 +831,7 @@ async def handle_request(message: types.Message):
                     logging.warning(f"Ошибка ИИ: {e}")
 
             if answer:
+                remember_turn(user_id, message.text, answer)
                 text = html.escape(answer)
                 if results:
                     links = []
@@ -766,6 +841,8 @@ async def handle_request(message: types.Message):
                         links.append(f"• <a href=\"{link}\">{title}</a>")
                     text += "\n\n<b>Источники:</b>\n" + "\n".join(links)
             elif results:
+                summary = "; ".join(item.get("title", "") for item in results[:3] if item.get("title"))
+                remember_turn(user_id, message.text, summary)
                 text = "🔎 <b>Вот что удалось найти:</b>\n\n"
                 for item in results[:3]:
                     title = html.escape(item.get("title", "Источник"))
