@@ -276,12 +276,17 @@ def _ddgs_collect(queries, is_gif=False):
         queries = [queries]
 
     query_blob = " ".join(queries).lower()
-    keys = set()
+    # Для каждого запроса (рус/англ) свой набор слов: заголовок картинки
+    # обычно на одном языке, поэтому считаем совпадение внутри одного запроса.
+    key_sets = []
     for q in queries:
+        ks = set()
         for w in re.findall(r"[а-яёa-z0-9]{3,}", q.lower()):
             if w in WEAK_KEY_WORDS:
                 continue
-            keys.add(w[:-2] if len(w) >= 6 else w)
+            ks.add(w[:-2] if len(w) >= 6 else w)
+        if ks:
+            key_sets.append(ks)
 
     matched = {}
     fallback = []
@@ -322,9 +327,15 @@ def _ddgs_collect(queries, is_gif=False):
                     fallback.append(url)
 
                 title = str(item.get("title", "")).lower()
-                score = sum(1 for k in keys if re.search(r"\b" + re.escape(k), title))
-                if score and url not in matched:
-                    matched[url] = score
+                # доля слов одного запроса, найденных в заголовке (берём лучший запрос)
+                ratio = 0.0
+                for ks in key_sets:
+                    hit = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
+                    ratio = max(ratio, hit / len(ks))
+                # нужно совпадение минимум половины слов, одного слова мало
+                # (иначе на «FNAF / Five Nights at Freddy's» находится афиша группы Five)
+                if ratio >= 0.5 and url not in matched:
+                    matched[url] = ratio
 
             if len(matched) >= 8:
                 break
@@ -695,11 +706,6 @@ async def handle_request(message: types.Message):
                 random.shuffle(head)
                 pix = head + pix[10:]
                 done = await try_send_photos(message, pix[:6], f"📸 «{query}» · Pixabay")
-
-            # 4) Последний шанс: любые чистые картинки из ddgs (могут быть не по теме).
-            # Если не хочешь рисковать неподходящими фото, удали этот блок.
-            if not done:
-                done = await try_send_photos(message, ddg_fallback[:10], f"📸 «{query}»", fallback_url=True)
 
             if done:
                 try:
