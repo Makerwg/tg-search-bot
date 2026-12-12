@@ -37,14 +37,14 @@ user_locks = {}
 
 MEDIA_ALIASES = {
     "во все тяжкие": ("Во все тяжкие", "Breaking Bad", [
-        "Breaking Bad television series",
+        "Breaking Bad Walter White Bryan Cranston",
+        "Breaking Bad AMC series poster",
         "Breaking Bad Walter White Jesse Pinkman",
-        "Breaking Bad official promotional poster",
     ]),
     "breaking bad": ("Во все тяжкие", "Breaking Bad", [
-        "Breaking Bad television series",
+        "Breaking Bad Walter White Bryan Cranston",
+        "Breaking Bad AMC series poster",
         "Breaking Bad Walter White Jesse Pinkman",
-        "Breaking Bad official promotional poster",
     ]),
     "лучше звоните солу": ("Лучше звоните Солу", "Better Call Saul", [
         "Better Call Saul television series",
@@ -116,7 +116,7 @@ IGNORE_RELEVANCE_WORDS = {
 }
 BAD_IMAGE_DOMAINS = ("bing.com", "microsoft.com", "gstatic.com", "googleusercontent.com", "wikimedia.org", "wikipedia.org")
 NOISE_URL_TOKENS = ("wave", "waves", "wallpaper", "background", "abstract", "placeholder", "icon", "logo", "avatar")
-WEAK_KEY_WORDS = {"все", "сериал", "сериала", "фильм", "фильма", "игра", "игры", "series", "movie", "film", "show", "game", "the", "and", "tv"}
+WEAK_KEY_WORDS = {"все", "сериал", "сериала", "фильм", "фильма", "игра", "игры", "series", "movie", "film", "show", "game", "the", "and", "tv", "amc"}
 SPAM_NOISE_WORDS = {"cricket", "odi", "squad", "england", "india", "match", "scorecard", "batting", "bowling"}
 
 
@@ -294,7 +294,7 @@ def _image_relevance(query, item):
         return 0.0
     ratio = hits / len(tokens)
     if len(tokens) >= 2 and hits < 2:
-        ratio = max(0.25, ratio * 0.5)
+        return 0.15
     if hits >= 2:
         ratio += 0.6
     return ratio
@@ -342,7 +342,7 @@ def _ddgs_collect(queries, is_gif=False):
             if not is_gif and ((width and width < 220) or (height and height < 180)):
                 continue
             score = _image_relevance(query, item)
-            if score >= 0.2 and (url not in found or score > found[url][0]):
+            if score >= 0.35 and (url not in found or score > found[url][0]):
                 found[url] = (score, url)
         if len(found) >= 8:
             break
@@ -380,7 +380,7 @@ async def search_pixabay(query, lang="en"):
 async def search_wikimedia(query):
     if not query:
         return []
-    clean_q = re.sub(r"\b(television|series|show|tv|movie|film|poster|cast)\b", "", query, flags=re.I).strip() or query
+    clean_q = re.sub(r"\b(television|series|show|tv|movie|film|poster|cast|amc)\b", "", query, flags=re.I).strip() or query
     params = {
         "action": "query", "format": "json", "generator": "search",
         "gsrnamespace": 6, "gsrsearch": clean_q, "gsrlimit": 15,
