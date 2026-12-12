@@ -286,7 +286,7 @@ def _ddgs_collect(queries, is_gif=False):
                         safesearch="moderate",
                         type_image="gif" if is_gif else None,
                         backend=backend,
-                        max_results=30,
+                        max_results=35,
                     ))
             except Exception as e:
                 logging.warning(f"DDGS картинки ({backend}, '{q}'): {e}")
@@ -312,12 +312,12 @@ def _ddgs_collect(queries, is_gif=False):
                 for ks in key_sets:
                     hit = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
                     best_ratio = max(best_ratio, hit / len(ks))
-                if best_ratio >= 0.5 and url not in matched:
+                if best_ratio >= 0.25 and url not in matched:
                     matched[url] = best_ratio
 
-            if len(matched) >= 6:
+            if len(matched) >= 8:
                 break
-        if len(matched) >= 6:
+        if len(matched) >= 8:
             break
 
     return sorted(matched, key=lambda u: -matched[u])
@@ -340,7 +340,8 @@ async def normalize_image_query(query):
                     "content": (
                         "Преобразуй запрос в короткий точный поисковый запрос для картинок. "
                         "Учитывай названия фильмов, сериалов, игр и мемов, исправляй опечатки и сленг. "
-                        "Пример: 'сериал во все тяжкие' -> 'Во все тяжкие сериал | Breaking Bad TV series'. "
+                        "Не добавляй лишние слова вроде 'сериал', 'фильм', 'TV series' — пиши само название. "
+                        "Пример: 'сериал во все тяжкие' -> 'Во все тяжкие | Breaking Bad'. "
                         "Ответь в формате: русский запрос | english query. Только эта строка."
                     ),
                 },
