@@ -395,7 +395,8 @@ def _ddgs_collect(queries, is_gif=False):
         for w in re.findall(r"[а-яёa-z0-9]{3,}", q.lower()):
             if w in WEAK_KEY_WORDS or w.isdigit():
                 continue
-            ks.add(w[:-2] if len(w) >= 6 else w)
+            stem = w[:-1] if len(w) >= 7 else (w[:-2] if len(w) >= 6 else w)
+            ks.add(stem)
         if ks:
             key_sets.append(ks)
 
@@ -434,12 +435,21 @@ def _ddgs_collect(queries, is_gif=False):
                     continue
 
                 title = str(item.get("title", "")).lower()
-                best_ratio = 0.0
+                url_lower = url.lower()
+                best_score = 0.0
                 for ks in key_sets:
-                    hit = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
-                    best_ratio = max(best_ratio, hit / len(ks))
-                if best_ratio >= 0.25 and url not in matched:
-                    matched[url] = best_ratio
+                    hits = sum(1 for k in ks if re.search(r"\b" + re.escape(k), title))
+                    if hits == 0:
+                        url_hits = sum(1 for k in ks if k in url_lower)
+                        if url_hits >= 2:
+                            hits = url_hits
+                    ratio = hits / len(ks)
+                    if hits >= 2:
+                        ratio += 1.0
+                    best_score = max(best_score, ratio)
+
+                if best_score >= 0.25 and url not in matched:
+                    matched[url] = best_score
 
             if len(matched) >= 8:
                 break
