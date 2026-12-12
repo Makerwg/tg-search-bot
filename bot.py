@@ -83,6 +83,27 @@ STOP_WORDS = [
     "из", "с", "про", "на", "тему", "мне", "пожалуйста", "загугли", "поищи",
 ]
 
+BAD_IMAGE_DOMAINS = (
+    "bing.com",
+    "microsoft.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "wikimedia.org",
+    "wikipedia.org",
+)
+
+NOISE_URL_TOKENS = (
+    "wave",
+    "waves",
+    "wallpaper",
+    "background",
+    "abstract",
+    "placeholder",
+    "icon",
+    "logo",
+    "avatar",
+)
+
 
 # ---------------------------------------------------------------- математика
 def fmt_number(value):
@@ -163,27 +184,19 @@ def clean_query(text):
 
 
 # ------------------------------------------------------------------- поиск
-def search_images(query, is_gif=False):
-    for attempt in range(2):
-        try:
-            with DDGS(timeout=15) as ddgs:
-                results = ddgs.images(
-                    query=query,
-                    region="ru-ru",
-                    safesearch="moderate",
-                    type_image="gif" if is_gif else None,
-                    max_results=15,
-                )
-                urls = [item["image"] for item in results if "image" in item]
-                if urls:
-                    return urls
-        except Exception as e:
-            logging.warning(f"Поиск картинок, попытка {attempt + 1}: {e}")
-    return []
+def _query_stems(query):
+    """Основы слов запроса: нужны, чтобы проверить, что найденное фото
+    действительно про то, что просили (а не случайная картинка)."""
+    words = re.findall(r"[а-яёa-z0-9]+", query.lower())
+    long_words = [w for w in words if len(w) >= 4]
+    words = long_words or [w for w in words if len(w) >= 3]
+    return [w[:-2] if len(w) >= 6 else w for w in words]
 
 
 async def search_pixabay(query, lang="ru"):
-    """Поиск фото в Pixabay (бесплатный API, работает с серверов). Возвращает список ссылок."""
+    """Поиск фото в Pixabay (бесплатный API, работает с серверов).
+    Оставляет только фото, в тегах которых есть слова из запроса,
+    иначе на непонятный запрос Pixabay выдаёт случайные картинки."""
     if not PIXABAY_API_KEY:
         return []
     params = {
@@ -202,8 +215,17 @@ async def search_pixabay(query, lang="ru"):
                     logging.warning(f"Pixabay: HTTP {response.status}")
                     return []
                 data = await response.json()
-        urls = [h.get("largeImageURL") or h.get("webformatURL") for h in data.get("hits", [])]
-        return [u for u in urls if u]
+
+        stems = _query_stems(query)
+        urls = []
+        for h in data.get("hits", []):
+            tags = str(h.get("tags", "")).lower()
+            if stems and not all(s in tags for s in stems):
+                continue
+            u = h.get("largeImageURL") or h.get("webformatURL")
+            if u:
+                urls.append(u)
+        return urls
     except Exception as e:
         logging.warning(f"Pixabay: {e}")
         return []
@@ -211,7 +233,10 @@ async def search_pixabay(query, lang="ru"):
 
 async def download_bytes(url):
     timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "TelegramSearchBot/1.0 (personal hobby project)"}) as session:
+    async with aiohttp.ClientSession(
+        timeout=timeout,
+        headers={"User-Agent": "TelegramSearchBot/1.0 (personal hobby project)"},
+    ) as session:
         async with session.get(url, allow_redirects=True) as response:
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}")
@@ -221,17 +246,6 @@ async def download_bytes(url):
             return data
 
 
-BAD_IMAGE_DOMAINS = (
-    "bing.com",
-    "microsoft.com",
-    "gstatic.com",
-    "googleusercontent.com",
-    "wikimedia.org",
-    "wikipedia.org",
-)
-
-
-
 def _to_int(val):
     try:
         return int(val)
@@ -239,23 +253,33 @@ def _to_int(val):
         return 0
 
 
+def _has_noise_in_url(url, query_lower):
+    u = url.lower()
+    for token in NOISE_URL_TOKENS:
+        if token in u and token not in query_lower:
+            return True
+    return False
+
+
 def search_ddgs_images(queries, is_gif=False):
     """queries: список запросов (русский и английский).
-    Возвращает только картинки, в заголовке которых есть слова запроса,
-    лучшие совпадения идут первыми. Случайный мусор не отправляем."""
+    Сначала отдаёт результаты с совпадением слов в заголовке;
+    если совпадений по заголовкам нет, возвращает чистые результаты без шума."""
     if isinstance(queries, str):
         queries = [queries]
 
+    query_blob = " ".join(queries).lower()
     keys = set()
     for q in queries:
         for w in re.findall(r"[а-яёa-z0-9]{3,}", q.lower()):
             keys.add(w[:-2] if len(w) >= 6 else w)
 
-    found = {}
-    sample_titles = []
+    matched = {}
+    fallback = []
+
     for q in queries:
         region = "ru-ru" if re.search(r"[а-яё]", q.lower()) else "wt-wt"
-        for backend in ("auto", "duckduckgo"):
+        for backend in ("bing", "duckduckgo", "auto"):
             try:
                 with DDGS(timeout=15) as ddgs:
                     results = list(ddgs.images(
@@ -278,29 +302,34 @@ def search_ddgs_images(queries, is_gif=False):
                     continue
                 if url.lower().endswith((".svg", ".ico", ".webp")):
                     continue
+                if _has_noise_in_url(url, query_blob):
+                    continue
                 w = _to_int(item.get("width"))
                 h = _to_int(item.get("height"))
                 if not is_gif and ((w and w < 250) or (h and h < 250)):
                     continue
+
+                if url not in fallback:
+                    fallback.append(url)
+
                 title = str(item.get("title", "")).lower()
-                if len(sample_titles) < 6:
-                    sample_titles.append(title[:60])
                 score = sum(1 for k in keys if re.search(r"\b" + re.escape(k), title))
-                if score and url not in found:
-                    found[url] = score
-            if found:
+                if score and url not in matched:
+                    matched[url] = score
+
+            if len(matched) >= 8:
                 break
-        if len(found) >= 8:
+        if len(matched) >= 8:
             break
 
-    if not found:
-        logging.info(f"Картинки {queries}: совпадений по заголовкам нет. Примеры заголовков: {sample_titles}")
-    return sorted(found, key=lambda u: -found[u])
+    if matched:
+        return sorted(matched, key=lambda u: -matched[u])
+    return fallback[:15]
 
 
 async def normalize_image_query(query):
     """Возвращает (русский запрос, английский запрос).
-    Исправляет опечатки и сленг: 'котяра' -> ('кот', 'cat')."""
+    Учитывает названия фильмов/сериалов/игр, сленг и опечатки."""
     if not ai:
         return query, ""
     try:
@@ -311,10 +340,11 @@ async def normalize_image_query(query):
                 {
                     "role": "system",
                     "content": (
-                        "Преобразуй запрос в короткий точный запрос для поиска картинок. "
-                        "Исправь опечатки, замени сленг и уменьшительные слова нейтральным словом. "
+                        "Преобразуй запрос в короткий точный поисковый запрос для картинок. "
+                        "Учитывай названия фильмов, сериалов, игр и мемов (например: 'во все тяжкие' -> 'Во все тяжкие | Breaking Bad'), "
+                        "исправляй опечатки и сленг. "
                         "Ответь в формате: русский запрос | english query. "
-                        "Пример: котяра -> кот | cat. Только эта строка, без пояснений."
+                        "Только эта строка, без пояснений."
                     ),
                 },
                 {"role": "user", "content": query},
@@ -358,7 +388,7 @@ async def search_wikimedia(query):
             info = (page.get("imageinfo") or [{}])[0]
             if info.get("mime") not in ("image/jpeg", "image/png"):
                 continue
-            if info.get("width", 0) < 400 or info.get("height", 0) < 300:
+            if _to_int(info.get("width")) < 400 or _to_int(info.get("height")) < 300:
                 continue
             url = info.get("thumburl") or info.get("url")
             if url:
@@ -379,7 +409,7 @@ async def try_send_photos(message, urls, caption, fallback_url=False):
             except Exception:
                 if not fallback_url:
                     raise
-                photo = url  # пусть Telegram сам скачает по ссылке
+                photo = url
             await message.answer_photo(photo=photo, caption=caption)
             return True
         except Exception as e:
@@ -399,8 +429,8 @@ async def to_english(query):
                 {
                     "role": "system",
                     "content": (
-                        "Переведи запрос для поиска гифок на английский, исправь опечатки и сленг. "
-                        "Ответь только переводом, без кавычек и пояснений."
+                        "Переведи запрос для поиска гифок на английский, учитывай названия фильмов/сериалов/мемов, "
+                        "исправь опечатки и сленг. Ответь только переводом, без кавычек и пояснений."
                     ),
                 },
                 {"role": "user", "content": query},
@@ -414,7 +444,7 @@ async def to_english(query):
 
 
 async def search_giphy(query):
-    """Поиск гифок в GIPHY (бесплатный ключ, 100 запросов в час). Возвращает список ссылок на gif."""
+    """Поиск гифок в GIPHY (бесплатный ключ). Возвращает список ссылок на gif."""
     if not GIPHY_API_KEY:
         return []
     q = await to_english(query)
@@ -431,8 +461,10 @@ async def search_giphy(query):
         urls = []
         for item in data.get("data", []):
             images = item.get("images", {})
-            url = (images.get("downsized", {}).get("url")
-                   or images.get("original", {}).get("url"))
+            url = (
+                images.get("downsized", {}).get("url")
+                or images.get("original", {}).get("url")
+            )
             if url:
                 urls.append(url)
         return urls
@@ -516,7 +548,6 @@ def is_relevant(query, results):
 
 
 def search_text(query):
-    # Перебираем поисковые движки по очереди, пока один не вернёт подходящий результат
     for backend in ("yahoo", "brave", "startpage", "wikipedia", "duckduckgo", "auto"):
         try:
             with DDGS(timeout=15) as ddgs:
@@ -623,13 +654,24 @@ async def handle_request(message: types.Message):
     wait_msg = await message.answer(status_map[intent])
 
     try:
-        # ---------- картинки и гифки ----------
-        if intent in ("photo", "gif"):
-            # Фото: Pixabay -> Wikimedia Commons -> DDGS (только с совпадением по заголовку)
-            if intent == "photo":
-                ru_q, en_q = await normalize_image_query(query)
-                logging.info(f"Фото: '{query}' -> ru='{ru_q}', en='{en_q}'")
+        if intent == "photo":
+            ru_q, en_q = await normalize_image_query(query)
+            logging.info(f"Фото: '{query}' -> ru='{ru_q}', en='{en_q}'")
 
+            # 1) Веб-картинки: понимают конкретные названия, людей, сериалы
+            queries = [q for q in (ru_q, en_q) if q]
+            ddg_urls = await asyncio.to_thread(search_ddgs_images, queries, False)
+            done = await try_send_photos(message, ddg_urls[:12], f"📸 «{query}»", fallback_url=True)
+
+            # 2) Wikimedia: люди, места, достопримечательности
+            if not done:
+                wiki = await search_wikimedia(en_q or ru_q)
+                if not wiki and en_q and ru_q:
+                    wiki = await search_wikimedia(ru_q)
+                done = await try_send_photos(message, wiki[:6], f"📸 «{query}» · Wikimedia Commons")
+
+            # 3) Pixabay: запасной вариант для простых запросов (с фильтром по тегам)
+            if not done:
                 pix = await search_pixabay(en_q, "en") if en_q else []
                 pix += [u for u in await search_pixabay(ru_q, "ru") if u not in pix]
                 head = pix[:10]
@@ -637,68 +679,41 @@ async def handle_request(message: types.Message):
                 pix = head + pix[10:]
                 done = await try_send_photos(message, pix[:6], f"📸 «{query}» · Pixabay")
 
-                if not done:
-                    wiki = await search_wikimedia(en_q or ru_q)
-                    if not wiki and en_q and ru_q:
-                        wiki = await search_wikimedia(ru_q)
-                    done = await try_send_photos(message, wiki[:6], f"📸 «{query}» · Wikimedia Commons")
-
-                if not done:
-                    queries = [q for q in (ru_q, en_q) if q]
-                    ddg_urls = await asyncio.to_thread(search_ddgs_images, queries, False)
-                    done = await try_send_photos(message, ddg_urls[:10], f"📸 «{query}»", fallback_url=True)
-
-                if done:
-                    try:
-                        await wait_msg.delete()
-                    except Exception:
-                        pass
-                else:
-                    await wait_msg.edit_text(
-                        f"Не нашёл подходящих картинок по запросу «{query}» 😔 Попробуй уточнить."
-                    )
-                return
-
-            if intent == "gif":
-                gif_urls = await search_giphy(query)
-                head = gif_urls[:8]
-                random.shuffle(head)
-                for url in head[:5]:
-                    try:
-                        await message.answer_animation(animation=url, caption=f"🎞 «{query}» · GIPHY")
-                    except Exception as e:
-                        logging.info(f"GIPHY, пропуск {url}: {e}")
-                        continue
-                    try:
-                        await wait_msg.delete()
-                    except Exception:
-                        pass
-                    return
-
-            urls = await asyncio.to_thread(search_images, query, intent == "gif")
-            if not urls:
-                await wait_msg.edit_text(f"По запросу «{query}» ничего не нашлось 😔")
-                return
-
-            random.shuffle(urls)
-            for url in urls[:6]:
+            if done:
                 try:
-                    if intent == "gif":
-                        await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
-                    else:
-                        await message.answer_photo(photo=url, caption=f"📸 «{query}»")
+                    await wait_msg.delete()
                 except Exception:
-                    continue  # эта ссылка не загрузилась, пробуем следующую
+                    pass
+            else:
+                await wait_msg.edit_text(
+                    f"Не нашёл подходящих картинок по запросу «{query}» 😔 Попробуй уточнить."
+                )
 
+        elif intent == "gif":
+            gif_urls = await search_giphy(query)
+            if not gif_urls:
+                _, en_q = await normalize_image_query(query)
+                gif_urls = await asyncio.to_thread(search_ddgs_images, [query, en_q], True)
+            if not gif_urls:
+                await wait_msg.edit_text(f"Гифок по запросу «{query}» не нашлось 😔")
+                return
+
+            head = gif_urls[:8]
+            random.shuffle(head)
+            for url in head[:5]:
+                try:
+                    await message.answer_animation(animation=url, caption=f"🎞 «{query}»")
+                except Exception as e:
+                    logging.info(f"GIF, пропуск {url}: {e}")
+                    continue
                 try:
                     await wait_msg.delete()
                 except Exception:
                     pass
                 return
 
-            await wait_msg.edit_text("Не удалось загрузить файл в Telegram. Попробуй другой запрос!")
+            await wait_msg.edit_text("Не удалось загрузить гифку в Telegram. Попробуй другой запрос!")
 
-        # ---------- видео ----------
         elif intent == "video":
             yt = await search_youtube(query)
             if yt:
@@ -727,7 +742,6 @@ async def handle_request(message: types.Message):
 
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
 
-        # ---------- новости ----------
         elif intent == "news":
             news_list = await asyncio.to_thread(search_news, query)
             if not news_list:
@@ -744,7 +758,6 @@ async def handle_request(message: types.Message):
 
             await wait_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
-        # ---------- текстовый поиск + ответ ИИ ----------
         elif intent == "text":
             results = await asyncio.to_thread(search_text, query)
 
