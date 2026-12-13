@@ -21,6 +21,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "")
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
+# Бесплатный ключ TMDB (фильмы, сериалы, актёры): themoviedb.org -> Settings -> API
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
 
 if not TELEGRAM_TOKEN:
     raise RuntimeError("Не задана переменная окружения TELEGRAM_TOKEN")
@@ -521,6 +523,78 @@ async def search_wikimedia(query):
         return []
 
 
+def _tmdb_name_matches(tokens, name):
+    """Все слова запроса есть в названии, и в названии не больше одного лишнего слова."""
+    name_tokens = re.findall(r"[а-яёa-z0-9]+", name.lower())
+    if not name_tokens or len(name_tokens) > len(tokens) + 1:
+        return False
+    return all(any(nt.startswith(t if len(t) < 6 else t[:-2]) for nt in name_tokens) for t in tokens)
+
+
+async def search_tmdb_images(queries):
+    """Постеры и кадры фильмов/сериалов и фото актёров из TMDB (бесплатно, без дневных лимитов)."""
+    if not TMDB_API_KEY:
+        return []
+    headers, base_params = {}, {}
+    if TMDB_API_KEY.startswith("eyJ"):  # v4 Read Access Token
+        headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
+    else:
+        base_params["api_key"] = TMDB_API_KEY
+    stop = {"the", "of", "and"}
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for query in dict.fromkeys(q.strip() for q in queries if q and q.strip()):
+                params = dict(base_params, query=query[:100], language="ru-RU", include_adult="false")
+                async with session.get("https://api.themoviedb.org/3/search/multi", params=params) as response:
+                    if response.status != 200:
+                        logging.warning("TMDB search HTTP %s", response.status)
+                        continue
+                    data = await response.json()
+                tokens = [t for t in re.findall(r"[а-яёa-z0-9]{2,}", query.lower()) if t not in stop]
+                for item in data.get("results", [])[:6]:
+                    media = item.get("media_type")
+                    if media not in ("movie", "tv", "person") or not item.get("id"):
+                        continue
+                    name_fields = [str(item.get(k) or "") for k in ("title", "original_title", "name", "original_name")]
+                    names = " / ".join(n for n in name_fields if n).lower()
+                    # название должно почти совпадать с запросом: так «кот» не превратится в фильм «Кот в сапогах»
+                    if not tokens or not any(_tmdb_name_matches(tokens, n) for n in name_fields if n):
+                        continue
+                    img_params = dict(base_params, include_image_language="ru,en,null")
+                    async with session.get(f"https://api.themoviedb.org/3/{media}/{item['id']}/images", params=img_params) as response:
+                        images = await response.json() if response.status == 200 else {}
+                    urls = []
+                    if media == "person":
+                        for p in sorted(images.get("profiles", []), key=lambda x: x.get("vote_average", 0), reverse=True)[:8]:
+                            urls.append("https://image.tmdb.org/t/p/h632" + p["file_path"])
+                        if not urls and item.get("profile_path"):
+                            urls.append("https://image.tmdb.org/t/p/h632" + item["profile_path"])
+                    else:
+                        for b in sorted(images.get("backdrops", []), key=lambda x: x.get("vote_average", 0), reverse=True)[:6]:
+                            urls.append("https://image.tmdb.org/t/p/w1280" + b["file_path"])
+                        for p in sorted(images.get("posters", []), key=lambda x: x.get("vote_average", 0), reverse=True)[:3]:
+                            urls.append("https://image.tmdb.org/t/p/w780" + p["file_path"])
+                        if not urls:
+                            for key, size in (("backdrop_path", "w1280"), ("poster_path", "w780")):
+                                if item.get(key):
+                                    urls.append(f"https://image.tmdb.org/t/p/{size}" + item[key])
+                    if urls:
+                        logging.info("TMDB '%s' -> %s (%s), картинок %s", query, names[:50], media, len(urls))
+                        return urls
+        return []
+    except Exception as exc:
+        logging.warning("TMDB: %s", exc)
+        return []
+
+
+async def send_from_tmdb(message, en_query, ru_query, caption):
+    urls = await search_tmdb_images([en_query, ru_query])
+    head = urls[:6]
+    random.shuffle(head)
+    return await try_send_photos(message, head + urls[6:], caption, fallback_url=True)
+
+
 async def download_bytes(url):
     timeout = aiohttp.ClientTimeout(total=10)
     agent = WIKI_UA if "wikimedia.org" in url else "Mozilla/5.0 TelegramSearchBot/1.0"
@@ -701,7 +775,8 @@ async def cmd_start(message: types.Message):
         "🧮 <b>Математика:</b> «корень из 17» или «125 * 48»\n"
         "📸 <b>Картинки:</b> «рыжий кот» или «покажи Во все тяжкие»\n"
         "🔎 <b>Вопросы:</b> «что такое квантовый компьютер?»\n"
-        "🎞 <b>Гифки</b>, 🎬 <b>видео</b>, 📰 <b>новости</b> — добавь нужное слово или выбери режим.",
+        "🎞 <b>Гифки</b>, 🎬 <b>видео</b>, 📰 <b>новости</b> — добавь нужное слово или выбери режим.\n\n"
+        "<i>This product uses the TMDB API but is not endorsed or certified by TMDB.</i>",
         reply_markup=main_keyboard, parse_mode="HTML",
     )
 
@@ -762,11 +837,18 @@ async def handle_request(message: types.Message):
                     ru_query, en_query = await normalize_image_query(query)
                     queries = [en_query, ru_query]
 
-                # 1) Поиск картинок (с проверкой по заголовкам)
-                urls = await asyncio.to_thread(_ddgs_collect, queries, False, bool(alias))
-                sent = await try_send_photos(message, urls, f"📸 «{safe_query}»", fallback_url=True)
+                sent = False
 
-                # 2) Для известных названий (сериалы, фильмы): главные картинки статей Википедии
+                # 0) Известные названия: сначала TMDB (постеры и кадры фильмов, сериалов, фото актёров)
+                if alias:
+                    sent = await send_from_tmdb(message, en_query, ru_query, f"📸 «{safe_query}» · TMDB")
+
+                # 1) Поиск картинок (с проверкой по заголовкам)
+                if not sent:
+                    urls = await asyncio.to_thread(_ddgs_collect, queries, False)
+                    sent = await try_send_photos(message, urls, f"📸 «{safe_query}»", fallback_url=True)
+
+                # 2) Для известных названий: главные картинки статей Википедии
                 if not sent and alias:
                     sent = await send_from_wikipedia(message, en_query, ru_query, f"📸 «{safe_query}» · Wikipedia")
 
@@ -780,14 +862,18 @@ async def handle_request(message: types.Message):
                         if sent:
                             break
 
-                # 4) Pixabay для общих объектов (для сериалов не подменяем кадры случайными тегами)
+                # 4) Pixabay для общих объектов
                 if not sent and not alias:
                     pix_urls = await search_pixabay(en_query, "en")
                     if not pix_urls and ru_query:
                         pix_urls = await search_pixabay(ru_query, "ru")
                     sent = await try_send_photos(message, pix_urls, f"📸 «{safe_query}» · Pixabay")
 
-                # 5) Последний шанс для остальных запросов: картинки статей Википедии
+                # 5) Названия фильмов, сериалов и имена актёров, которых нет в списке алиасов
+                if not sent and not alias:
+                    sent = await send_from_tmdb(message, en_query, ru_query, f"📸 «{safe_query}» · TMDB")
+
+                # 6) Последний шанс: картинки статей Википедии
                 if not sent and not alias:
                     sent = await send_from_wikipedia(message, en_query, ru_query, f"📸 «{safe_query}» · Wikipedia")
 
