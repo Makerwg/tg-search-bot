@@ -1,4 +1,3 @@
-
 import asyncio
 import datetime
 import html
@@ -144,6 +143,12 @@ MEDIA_HINTS = {
     "паук", "человек паук", "человек-паук", "spider", "spiderman", "spider-man",
     "brand new day", "совершенно новый день",
     "marvel", "dc", "netflix", "hbo", "amc", "disney", "аниме", "мультфильм",
+}
+FRESH_HINTS = {
+    "сегодня", "вчера", "сейчас", "актуальн", "свеж", "последн", "новост",
+    "вышел", "вышла", "вышло", "вышли", "анонс", "релиз", "результат",
+    "счет", "счёт", "матч", "курс", "цена", "цены", "погода", "тренд",
+    "2025", "2026",
 }
 
 
@@ -764,25 +769,64 @@ def is_relevant(query, results):
     return sum(1 for token in tokens if token in blob) >= min(2, len(tokens))
 
 
-def search_text(query):
+def _needs_fresh_web(question):
+    lower = (question or "").lower().replace("ё", "е")
+    return any(h in lower for h in FRESH_HINTS)
+
+
+def search_text(query, include_news=False):
+    merged, seen_urls = [], set()
     for backend in ("brave", "startpage", "wikipedia", "auto"):
         try:
             with DDGS(timeout=7) as ddgs:
                 results = list(ddgs.text(query=query, region="ru-ru", safesearch="moderate", backend=backend, max_results=5))
             if results and is_relevant(query, results):
                 logging.info("Текстовый поиск: %s", backend)
-                return results
+                for r in results:
+                    href = r.get("href") or ""
+                    if href not in seen_urls:
+                        seen_urls.add(href)
+                        merged.append(r)
+                break
         except Exception as exc:
             logging.warning("Текстовый поиск (%s): %s", backend, exc)
-    return []
+
+    if include_news or not merged:
+        news_items = search_news(query)
+        for n in news_items:
+            href = n.get("url") or ""
+            if href and href in seen_urls:
+                continue
+            if href:
+                seen_urls.add(href)
+            date_prefix = f"[{n.get('date')}] " if n.get("date") else ""
+            src_suffix = f" ({n.get('source')})" if n.get("source") else ""
+            merged.insert(0, {
+                "title": f"{date_prefix}{n.get('title', 'Новость')}{src_suffix}",
+                "body": n.get("body", ""),
+                "href": href,
+            })
+    return merged[:6]
 
 
 async def answer_with_ai(question, results):
     sources = "\n\n".join(f"[{i+1}] {r.get('title', '')}\n{r.get('body', '')}" for i, r in enumerate(results)) if results else "Источники не найдены."
+    today_str = datetime.date.today().strftime("%d.%m.%Y")
+    cur_year = datetime.date.today().year
     response = await ai.chat.completions.create(
         model=AI_MODEL, max_tokens=1000,
         messages=[
-            {"role": "system", "content": f"Ты помощник в Telegram. Сегодня {datetime.date.today():%d.%m.%Y}. Отвечай по-русски, кратко и по делу (2-5 предложений). Не выдумывай факты и ссылки. Если вопрос про свежие события, а источников нет, честно предупреди. Не используй Markdown и LaTeX."},
+            {
+                "role": "system",
+                "content": (
+                    f"Ты помощник в Telegram. Сегодня {today_str} (текущий год — {cur_year}). "
+                    f"Опирайся в первую очередь на переданные источники и учитывай актуальную дату {today_str}: "
+                    f"не утверждай, что события {cur_year} года ещё не произошли, если они уже отражены в источниках, "
+                    f"и не приписывай давним событиям статус «сегодняшних». "
+                    f"Отвечай по-русски, кратко и по делу (2-5 предложений). Не выдумывай факты и ссылки. "
+                    f"Если вопрос про свежие события, а источников нет, честно предупреди. Не используй Markdown и LaTeX."
+                ),
+            },
             {"role": "user", "content": f"Вопрос: {question}\n\nИсточники:\n{sources}"},
         ],
     )
@@ -958,7 +1002,8 @@ async def handle_request(message: types.Message):
                     await wait.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
             elif intent == "text":
-                results = await asyncio.to_thread(search_text, query)
+                include_news = _needs_fresh_web(query)
+                results = await asyncio.to_thread(search_text, query, include_news)
                 answer = None
                 if ai:
                     try:
