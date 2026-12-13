@@ -35,6 +35,12 @@ user_modes = {}
 user_history = {}
 user_locks = {}
 
+# Ответ на вопросы про имя бота
+BOT_NAME_REPLY = (
+    "Меня зовут <b>MYLB</b> — это расшифровывается как "
+    "<b>Make Your Life Better</b> («Сделай свою жизнь лучше») 🙂"
+)
+
 MEDIA_ALIASES = {
     "во все тяжкие": ("Во все тяжкие", "Breaking Bad", [
         "Breaking Bad Walter White Bryan Cranston",
@@ -122,6 +128,30 @@ SPAM_NOISE_WORDS = {"cricket", "odi", "squad", "england", "india", "match", "sco
 
 def strip_markup(text):
     return (text or "").replace("**", "").replace("*", "").replace("\\(", "").replace("\\)", "").strip()
+
+
+# ------------------------------------------------------------ имя бота
+def is_name_question(text):
+    """Вопросы вроде «как тебя зовут», «что у тебя за имя», «как расшифровывается MYLB»."""
+    t = " ".join(re.sub(r"[^\w\s]", " ", (text or "").lower().replace("ё", "е")).split())
+    if not t or len(t) > 80:
+        return False
+    if "mylb" in t:
+        return True
+    patterns = (
+        r"\bкак (тебя|вас) (зовут|звать|называют)\b",
+        r"\b(твое|ваше) (имя|название)\b",
+        r"\bкакое у тебя (имя|название)\b",
+        r"\bчто у тебя за (имя|название)\b",
+        r"\bу тебя (какое то |какое-то )?(имя|название)\b",
+        r"\bкто ты\b",
+        r"\bты кто\b",
+    )
+    if any(re.search(p, t) for p in patterns):
+        return True
+    asks_decode = any(w in t for w in ("расшифр", "значит", "означает"))
+    mentions_bot = any(p in t for p in ("твое имя", "твое название", "твоего имени", "твоего названия", "имя бота", "название бота", "у тебя"))
+    return asks_decode and mentions_bot
 
 
 def remember_turn(user_id, question, answer=""):
@@ -317,19 +347,26 @@ def _ddgs_collect(queries, is_gif=False):
     found = {}
     for query in [q.strip() for q in queries if q and q.strip()][:3]:
         region = "ru-ru" if re.search(r"[а-яё]", query.lower()) else "wt-wt"
-        try:
-            with DDGS(timeout=8) as ddgs:
-                results = list(ddgs.images(
-                    query=query,
-                    region=region,
-                    safesearch="moderate",
-                    type_image="gif" if is_gif else None,
-                    backend="bing",
-                    max_results=25,
-                ))
-        except Exception as exc:
-            logging.warning("DDGS images bing / %s: %s", query, exc)
-            continue
+        results = []
+        for backend in ("bing", "duckduckgo"):
+            try:
+                with DDGS(timeout=8) as ddgs:
+                    results = list(ddgs.images(
+                        query=query,
+                        region=region,
+                        safesearch="moderate",
+                        type_image="gif" if is_gif else None,
+                        backend=backend,
+                        max_results=25,
+                    ))
+            except Exception as exc:
+                logging.warning("DDGS images %s / %s: %s", backend, query, exc)
+                results = []
+                continue
+            if results:
+                break
+
+        accepted = 0
         for item in results:
             url = item.get("image", "")
             if not isinstance(url, str) or not url.startswith("https://"):
@@ -344,6 +381,8 @@ def _ddgs_collect(queries, is_gif=False):
             score = _image_relevance(query, item)
             if score >= 0.35 and (url not in found or score > found[url][0]):
                 found[url] = (score, url)
+                accepted += 1
+        logging.info("DDGS '%s': получено %s, принято %s", query, len(results), accepted)
         if len(found) >= 8:
             break
     return [row[1] for row in sorted(found.values(), key=lambda row: row[0], reverse=True)]
@@ -374,6 +413,37 @@ async def search_pixabay(query, lang="en"):
         return urls
     except Exception as exc:
         logging.warning("Pixabay: %s", exc)
+        return []
+
+
+async def search_wikipedia_images(query, lang="en"):
+    """Главные картинки статей Википедии по запросу (постеры, портреты, фото объектов). Без ключа."""
+    if not query or len(query.strip()) < 2:
+        return []
+    params = {
+        "action": "query", "format": "json", "generator": "search",
+        "gsrsearch": query[:100], "gsrlimit": 5,
+        "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 1000, "pilimit": 5,
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        headers = {"User-Agent": "TelegramSearchBot/1.0 (personal hobby project)"}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(f"https://{lang}.wikipedia.org/w/api.php", params=params) as response:
+                if response.status != 200:
+                    logging.warning("Wikipedia HTTP %s", response.status)
+                    return []
+                data = await response.json()
+        pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
+        urls = []
+        for page in pages:
+            url = (page.get("thumbnail") or {}).get("source")
+            if url and url not in urls:
+                urls.append(url)
+        logging.info("Wikipedia (%s) '%s': картинок %s", lang, query, len(urls))
+        return urls
+    except Exception as exc:
+        logging.warning("Wikipedia images: %s", exc)
         return []
 
 
@@ -446,6 +516,19 @@ async def try_send_photos(message, urls, caption, fallback_url=False):
             return True
         except Exception as exc:
             logging.info("Не удалось отправить фото %s: %s", url, exc)
+    return False
+
+
+async def send_from_wikipedia(message, en_query, ru_query, caption):
+    """Пробует главные картинки статей Википедии: сначала по английскому запросу, потом по русскому."""
+    tried = set()
+    for lang, query in (("en", en_query), ("ru", ru_query)):
+        if not query or (lang, query) in tried:
+            continue
+        tried.add((lang, query))
+        urls = await search_wikipedia_images(query, lang)
+        if await try_send_photos(message, urls, caption):
+            return True
     return False
 
 
@@ -566,7 +649,7 @@ async def answer_with_ai(question, results):
     response = await ai.chat.completions.create(
         model=AI_MODEL, max_tokens=1000,
         messages=[
-            {"role": "system", "content": f"Ты помощник в Telegram. Сегодня {datetime.date.today():%d.%m.%Y}. Отвечай по-русски, кратко и по делу (2-5 предложений). Не выдумывай факты и ссылки. Если вопрос про свежие события, а источников нет, честно предупреди. Не используй Markdown и LaTeX."},
+            {"role": "system", "content": f"Ты помощник в Telegram. Тебя зовут MYLB, это расшифровывается как Make Your Life Better. Сегодня {datetime.date.today():%d.%m.%Y}. Отвечай по-русски, кратко и по делу (2-5 предложений). Не выдумывай факты и ссылки. Если вопрос про свежие события, а источников нет, честно предупреди. Не используй Markdown и LaTeX."},
             {"role": "user", "content": f"Вопрос: {question}\n\nИсточники:\n{sources}"},
         ],
     )
@@ -578,7 +661,7 @@ async def cmd_start(message: types.Message):
     user_modes[message.from_user.id] = "auto"
     user_history.pop(message.from_user.id, None)
     await message.answer(
-        "Привет! Я работаю в <b>🧠 Умном авто-режиме</b>:\n\n"
+        "Привет! Я <b>MYLB</b> (Make Your Life Better) и работаю в <b>🧠 Умном авто-режиме</b>:\n\n"
         "🧮 <b>Математика:</b> «корень из 17» или «125 * 48»\n"
         "📸 <b>Картинки:</b> «рыжий кот» или «покажи Во все тяжкие»\n"
         "🔎 <b>Вопросы:</b> «что такое квантовый компьютер?»\n"
@@ -601,6 +684,11 @@ async def handle_request(message: types.Message):
     user_id = message.from_user.id
     lock = user_locks.setdefault(user_id, asyncio.Lock())
     async with lock:
+        if is_name_question(message.text):
+            remember_turn(user_id, message.text, "Меня зовут MYLB (Make Your Life Better)")
+            await message.answer(BOT_NAME_REPLY, parse_mode="HTML")
+            return
+
         math_answer = try_solve_math(message.text)
         if math_answer:
             remember_turn(user_id, message.text, math_answer)
@@ -638,9 +726,15 @@ async def handle_request(message: types.Message):
                     ru_query, en_query = await normalize_image_query(query)
                     queries = [en_query, ru_query]
 
+                # 1) Поиск картинок (с проверкой по заголовкам)
                 urls = await asyncio.to_thread(_ddgs_collect, queries, False)
                 sent = await try_send_photos(message, urls, f"📸 «{safe_query}»", fallback_url=True)
 
+                # 2) Для известных названий (сериалы, фильмы): главные картинки статей Википедии
+                if not sent and alias:
+                    sent = await send_from_wikipedia(message, en_query, ru_query, f"📸 «{safe_query}» · Wikipedia")
+
+                # 3) Wikimedia Commons
                 if not sent:
                     for wiki_query in (en_query, ru_query):
                         if not wiki_query:
@@ -650,12 +744,16 @@ async def handle_request(message: types.Message):
                         if sent:
                             break
 
-                # Pixabay подходит для общих объектов; для сериалов лучше не подменять кадры случайными тегами.
+                # 4) Pixabay для общих объектов (для сериалов не подменяем кадры случайными тегами)
                 if not sent and not alias:
                     pix_urls = await search_pixabay(en_query, "en")
                     if not pix_urls and ru_query:
                         pix_urls = await search_pixabay(ru_query, "ru")
                     sent = await try_send_photos(message, pix_urls, f"📸 «{safe_query}» · Pixabay")
+
+                # 5) Последний шанс для остальных запросов: картинки статей Википедии
+                if not sent and not alias:
+                    sent = await send_from_wikipedia(message, en_query, ru_query, f"📸 «{safe_query}» · Wikipedia")
 
                 if sent:
                     remember_turn(user_id, message.text, f"Фото по запросу: «{query}» ({en_query})")
