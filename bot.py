@@ -123,6 +123,7 @@ IGNORE_RELEVANCE_WORDS = {
 BAD_IMAGE_DOMAINS = ("bing.com", "microsoft.com", "gstatic.com", "googleusercontent.com", "wikimedia.org", "wikipedia.org")
 NOISE_URL_TOKENS = ("wave", "waves", "wallpaper", "background", "abstract", "placeholder", "icon", "logo", "avatar")
 WEAK_KEY_WORDS = {"все", "сериал", "сериала", "фильм", "фильма", "игра", "игры", "series", "movie", "film", "show", "game", "the", "and", "tv", "amc"}
+WIKI_UA = "TelegramSearchBot/1.0 (https://tg-search-bot-a9kn.onrender.com; personal hobby project)"
 SPAM_NOISE_WORDS = {"cricket", "odi", "squad", "england", "india", "match", "scorecard", "batting", "bowling"}
 
 
@@ -302,14 +303,21 @@ def _meaningful_tokens(text):
     return [t for t in tokens if t not in WEAK_KEY_WORDS and t not in IGNORE_RELEVANCE_WORDS and not t.isdigit()]
 
 
-def _image_relevance(query, item):
+def _haystack(item):
     title = str(item.get("title") or "")
     source = str(item.get("source") or "")
     url = str(item.get("image") or "")
-    haystack = f"{title} {source} {urlparse(url).path}".lower()
-    hay_words = set(re.findall(r"[а-яёa-z0-9]+", haystack))
-    if hay_words & SPAM_NOISE_WORDS:
+    return f"{title} {source} {urlparse(url).path}".lower()
+
+
+def _has_spam(item):
+    return bool(set(re.findall(r"[а-яёa-z0-9]+", _haystack(item))) & SPAM_NOISE_WORDS)
+
+
+def _image_relevance(query, item):
+    if _has_spam(item):
         return 0.0
+    haystack = _haystack(item)
     tokens = _meaningful_tokens(query)
     if not tokens:
         return 0.0
@@ -341,10 +349,13 @@ def _to_int(value):
         return 0
 
 
-def _ddgs_collect(queries, is_gif=False):
+def _ddgs_collect(queries, is_gif=False, lenient=False):
+    """Собирает картинки. Строгий режим: нужно совпадение слов запроса с заголовком.
+    lenient=True (для известных названий): если строгий отбор ничего не дал, берём всё,
+    что прошло базовые проверки (размер, домены, спам), лучшие по релевантности первыми."""
     if isinstance(queries, str):
         queries = [queries]
-    found = {}
+    strict, loose = {}, {}
     for query in [q.strip() for q in queries if q and q.strip()][:3]:
         region = "ru-ru" if re.search(r"[а-яё]", query.lower()) else "wt-wt"
         results = []
@@ -366,26 +377,47 @@ def _ddgs_collect(queries, is_gif=False):
             if results:
                 break
 
+        rejected = {}
+
+        def reject(reason):
+            rejected[reason] = rejected.get(reason, 0) + 1
+
         accepted = 0
         for item in results:
             url = item.get("image", "")
             if not isinstance(url, str) or not url.startswith("https://"):
+                reject("не https")
                 continue
             if any(domain in url.lower() for domain in BAD_IMAGE_DOMAINS) or url.lower().endswith((".svg", ".ico")):
+                reject("домен/формат")
                 continue
             if _has_noise_in_url(url, query):
+                reject("шум в ссылке")
                 continue
             width, height = _to_int(item.get("width")), _to_int(item.get("height"))
             if not is_gif and ((width and width < 220) or (height and height < 180)):
+                reject("мал размер")
+                continue
+            if _has_spam(item):
+                reject("спам")
                 continue
             score = _image_relevance(query, item)
-            if score >= 0.35 and (url not in found or score > found[url][0]):
-                found[url] = (score, url)
+            if url not in loose or score > loose[url][0]:
+                loose[url] = (score, url)
+            if score >= 0.35:
                 accepted += 1
-        logging.info("DDGS '%s': получено %s, принято %s", query, len(results), accepted)
-        if len(found) >= 8:
+                if url not in strict or score > strict[url][0]:
+                    strict[url] = (score, url)
+            else:
+                reject("нет совпадения с заголовком")
+        logging.info("DDGS '%s': получено %s, принято %s, отброшено %s", query, len(results), accepted, rejected)
+        if len(strict) >= 8:
             break
-    return [row[1] for row in sorted(found.values(), key=lambda row: row[0], reverse=True)]
+
+    chosen = strict or (loose if lenient else {})
+    if chosen is loose and loose:
+        logging.info("Мягкий режим: берём %s картинок без точного совпадения заголовков", len(loose))
+    return [row[1] for row in sorted(chosen.values(), key=lambda row: row[0], reverse=True)]
 
 
 async def search_pixabay(query, lang="en"):
@@ -427,11 +459,12 @@ async def search_wikipedia_images(query, lang="en"):
     }
     try:
         timeout = aiohttp.ClientTimeout(total=8)
-        headers = {"User-Agent": "TelegramSearchBot/1.0 (personal hobby project)"}
+        headers = {"User-Agent": WIKI_UA}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             async with session.get(f"https://{lang}.wikipedia.org/w/api.php", params=params) as response:
                 if response.status != 200:
-                    logging.warning("Wikipedia HTTP %s", response.status)
+                    body = (await response.text())[:150].replace("\n", " ")
+                    logging.warning("Wikipedia HTTP %s: %s", response.status, body)
                     return []
                 data = await response.json()
         pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 0))
@@ -458,10 +491,12 @@ async def search_wikimedia(query):
     }
     try:
         timeout = aiohttp.ClientTimeout(total=8)
-        headers = {"User-Agent": "TelegramSearchBot/1.0"}
+        headers = {"User-Agent": WIKI_UA}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             async with session.get("https://commons.wikimedia.org/w/api.php", params=params) as response:
                 if response.status != 200:
+                    body = (await response.text())[:150].replace("\n", " ")
+                    logging.warning("Wikimedia Commons HTTP %s: %s", response.status, body)
                     return []
                 data = await response.json()
         tokens = _meaningful_tokens(clean_q)
@@ -488,7 +523,7 @@ async def search_wikimedia(query):
 
 async def download_bytes(url):
     timeout = aiohttp.ClientTimeout(total=10)
-    agent = "TelegramSearchBot/1.0 (personal hobby project)" if "wikimedia.org" in url else "Mozilla/5.0 TelegramSearchBot/1.0"
+    agent = WIKI_UA if "wikimedia.org" in url else "Mozilla/5.0 TelegramSearchBot/1.0"
     async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": agent}) as session:
         async with session.get(url, allow_redirects=True) as response:
             if response.status != 200:
@@ -728,7 +763,7 @@ async def handle_request(message: types.Message):
                     queries = [en_query, ru_query]
 
                 # 1) Поиск картинок (с проверкой по заголовкам)
-                urls = await asyncio.to_thread(_ddgs_collect, queries, False)
+                urls = await asyncio.to_thread(_ddgs_collect, queries, False, bool(alias))
                 sent = await try_send_photos(message, urls, f"📸 «{safe_query}»", fallback_url=True)
 
                 # 2) Для известных названий (сериалы, фильмы): главные картинки статей Википедии
