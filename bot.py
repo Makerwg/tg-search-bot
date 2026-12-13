@@ -1,8 +1,4 @@
 
-
-
-Значок PY-файла
-bot
 import asyncio
 import datetime
 import html
@@ -71,6 +67,16 @@ MEDIA_ALIASES = {
         "Spider-Man movie character",
         "Spider-Man official movie poster",
     ]),
+    "человек паук совершенно новый день": ("Человек-паук: Совершенно новый день", "Spider-Man: Brand New Day", [
+        "Spider-Man Brand New Day",
+        "Spider-Man Brand New Day movie poster",
+        "Spider-Man Brand New Day Tom Holland",
+    ]),
+    "spider man brand new day": ("Человек-паук: Совершенно новый день", "Spider-Man: Brand New Day", [
+        "Spider-Man Brand New Day",
+        "Spider-Man Brand New Day movie poster",
+        "Spider-Man Brand New Day Tom Holland",
+    ]),
 }
 
 CONTEXT_HINTS = {
@@ -128,7 +134,7 @@ IGNORE_RELEVANCE_WORDS = {
     "лет", "the", "and", "for", "with", "what", "how", "why", "when", "where",
 }
 BAD_IMAGE_DOMAINS = ("bing.com", "microsoft.com", "gstatic.com", "googleusercontent.com", "wikimedia.org", "wikipedia.org")
-NOISE_URL_TOKENS = ("wave", "waves", "wallpaper", "background", "abstract", "placeholder", "icon", "logo", "avatar")
+NOISE_URL_TOKENS = ("wave", "waves", "wallpaper", "background", "abstract", "placeholder", "icon", "logo", "avatar", "collage", "menu", "restaurant", "cafe", "buffet")
 WEAK_KEY_WORDS = {"все", "сериал", "сериала", "фильм", "фильма", "игра", "игры", "series", "movie", "film", "show", "game", "the", "and", "tv", "amc"}
 WIKI_UA = "TelegramSearchBot/1.0 (https://tg-search-bot-a9kn.onrender.com; personal hobby project)"
 SPAM_NOISE_WORDS = {"cricket", "odi", "squad", "england", "india", "match", "scorecard", "batting", "bowling"}
@@ -136,6 +142,7 @@ MEDIA_HINTS = {
     "фильм", "фильма", "фильму", "фильмом", "сериал", "сериала", "сериалу", "сериалом",
     "сезон", "серия", "кино", "персонаж", "герой", "актер", "актёр", "актриса",
     "паук", "человек паук", "человек-паук", "spider", "spiderman", "spider-man",
+    "brand new day", "совершенно новый день",
     "marvel", "dc", "netflix", "hbo", "amc", "disney", "аниме", "мультфильм",
 }
 
@@ -281,7 +288,7 @@ def _alias_for(query):
     if "|" in query:
         candidates.extend(part.strip() for part in query.split("|", 1))
     for cand in candidates:
-        normalized = " ".join(re.sub(r"[^\w\s]", " ", cand.lower()).split())
+        normalized = " ".join(re.sub(r"[^\w\s]", " ", cand.lower().replace("ё", "е")).split())
         if normalized in MEDIA_ALIASES:
             return MEDIA_ALIASES[normalized]
     return None
@@ -305,7 +312,8 @@ async def normalize_image_query(query):
         if "|" in line:
             ru, en = [part.strip().strip('"«»') for part in line.split("|", 1)]
             return ru[:80] or query, en[:80] or query
-        return query, line[:80].strip('"«»') or query
+        en_clean = line[:80].strip('"«»')
+        return query, en_clean if en_clean else query
     except Exception as exc:
         logging.warning("Нормализация изображения: %s", exc)
         return query, query
@@ -366,7 +374,7 @@ def _ddgs_collect(queries, is_gif=False, lenient=False):
     if isinstance(queries, str):
         queries = [queries]
     strict, loose = {}, {}
-    for query in [q.strip() for q in queries if q and q.strip()][:3]:
+    for query in [q.strip() for q in queries if q and q.strip()][:4]:
         region = "ru-ru" if re.search(r"[а-яё]", query.lower()) else "wt-wt"
         results = []
         for backend in ("bing", "duckduckgo"):
@@ -849,7 +857,7 @@ async def handle_request(message: types.Message):
                     queries = [en_query, ru_query]
                 else:
                     ru_query, en_query = await normalize_image_query(query)
-                    queries = [en_query, ru_query]
+                    queries = [q for q in (en_query, ru_query, query) if q]
 
                 is_media = _looks_like_media(query, en_query, ru_query, alias)
                 sent = False
@@ -858,7 +866,11 @@ async def handle_request(message: types.Message):
                     sent = await send_from_tmdb(message, en_query, ru_query, f"📸 «{safe_query}» · TMDB")
 
                 if not sent:
-                    urls = await asyncio.to_thread(_ddgs_collect, queries, False, bool(alias))
+                    # Для медиа-запросов ставим английский вариант первым и не шлём мягкий шум по русскому запросу
+                    ddgs_queries = [en_query] if (is_media and en_query and re.search(r"[a-z]", en_query.lower())) else queries
+                    if is_media and query.lower() not in [q.lower() for q in ddgs_queries] and re.search(r"[a-z]", query.lower()):
+                        ddgs_queries.append(query)
+                    urls = await asyncio.to_thread(_ddgs_collect, ddgs_queries, False, False)
                     sent = await try_send_photos(message, urls, f"📸 «{safe_query}»", fallback_url=True)
 
                 if not sent and is_media:
