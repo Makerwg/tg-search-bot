@@ -423,7 +423,7 @@ async def search_wikipedia_images(query, lang="en"):
     params = {
         "action": "query", "format": "json", "generator": "search",
         "gsrsearch": query[:100], "gsrlimit": 5,
-        "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 1000, "pilimit": 5,
+        "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 960, "pilimit": 5,
     }
     try:
         timeout = aiohttp.ClientTimeout(total=8)
@@ -454,7 +454,7 @@ async def search_wikimedia(query):
     params = {
         "action": "query", "format": "json", "generator": "search",
         "gsrnamespace": 6, "gsrsearch": clean_q, "gsrlimit": 15,
-        "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": 1200,
+        "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": 960,
     }
     try:
         timeout = aiohttp.ClientTimeout(total=8)
@@ -487,8 +487,9 @@ async def search_wikimedia(query):
 
 
 async def download_bytes(url):
-    timeout = aiohttp.ClientTimeout(total=7)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "Mozilla/5.0 TelegramSearchBot/1.0"}) as session:
+    timeout = aiohttp.ClientTimeout(total=10)
+    agent = "TelegramSearchBot/1.0 (personal hobby project)" if "wikimedia.org" in url else "Mozilla/5.0 TelegramSearchBot/1.0"
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": agent}) as session:
         async with session.get(url, allow_redirects=True) as response:
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}")
@@ -515,7 +516,7 @@ async def try_send_photos(message, urls, caption, fallback_url=False):
             await message.answer_photo(photo=photo, caption=caption)
             return True
         except Exception as exc:
-            logging.info("Не удалось отправить фото %s: %s", url, exc)
+            logging.warning("Не удалось отправить фото %s: %s", url, exc)
     return False
 
 
@@ -527,7 +528,7 @@ async def send_from_wikipedia(message, en_query, ru_query, caption):
             continue
         tried.add((lang, query))
         urls = await search_wikipedia_images(query, lang)
-        if await try_send_photos(message, urls, caption):
+        if await try_send_photos(message, urls, caption, fallback_url=True):
             return True
     return False
 
@@ -740,7 +741,7 @@ async def handle_request(message: types.Message):
                         if not wiki_query:
                             continue
                         wiki_urls = await search_wikimedia(wiki_query)
-                        sent = await try_send_photos(message, wiki_urls, f"📸 «{safe_query}» · Wikimedia Commons")
+                        sent = await try_send_photos(message, wiki_urls, f"📸 «{safe_query}» · Wikimedia Commons", fallback_url=True)
                         if sent:
                             break
 
